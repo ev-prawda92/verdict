@@ -65,7 +65,7 @@ Install the binary on your PATH, then copy the `hooks` block from `.claude/hooks
 cargo install --path .
 ```
 
-`verdict hook` reads the hook's JSON on stdin and answers in the JSON form Claude Code passes to Claude (`hookSpecificOutput.additionalContext`). Plain printed text from these events is not documented as reaching Claude.
+`verdict hook` reads the hook's JSON on stdin and answers in the JSON form Claude Code passes to Claude (`hookSpecificOutput.additionalContext`). Plain printed text from these events does not reach Claude: on Claude Code 2.1.329 (9 Dec 2026), a hook printing plain text ran but Claude reported seeing nothing, while `verdict hook` reached Claude both after an edit and after `/compact`.
 
 - **`PostToolBatch`** fires after every batch of tool calls. verdict only runs git when the batch could have changed files (Edit, Write, MultiEdit, NotebookEdit, Bash, PowerShell), and only tells Claude when the brief differs from the last one it reported in that session. A read-only batch, or a repeat of the same warning, stays silent.
 - **`SessionStart` with matcher `compact`** fires right after compaction, and verdict always restates the current brief. `PostCompact` cannot pass text to Claude, so it is not used.
