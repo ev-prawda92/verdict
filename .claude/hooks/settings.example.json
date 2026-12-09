@@ -1,22 +1,24 @@
 {
   "hooks": {
-    "PostCompact": [
+    "PostToolBatch": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/verdict/target/release/verdict post-compact"
+            "command": "verdict hook",
+            "timeout": 30
           }
         ]
       }
     ],
-    "PostToolBatch": [
+    "SessionStart": [
       {
-        "matcher": "Edit|Write",
+        "matcher": "compact",
         "hooks": [
           {
             "type": "command",
-            "command": "/path/to/verdict/target/release/verdict"
+            "command": "verdict hook",
+            "timeout": 30
           }
         ]
       }

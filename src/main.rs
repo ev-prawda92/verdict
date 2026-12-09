@@ -593,45 +593,195 @@ fn collect_report(
 }
 
 const USAGE: &str = "\
-Usage: verdict [check | post-compact] [--json]
+Usage: verdict [check | post-compact | hook] [--json]
 
   check          Report risky blind spots in the current changes (default).
   post-compact   Same report, headed as a brief for after context compaction.
+  hook           Claude Code hook mode: reads the hook's JSON on stdin and
+                 passes the report to Claude only when it is new.
   --json         Print the full report as JSON.
   -h, --help     Show this help.
   -V, --version  Show the version.
 
 verdict prints nothing when there is nothing worth your attention.";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Check,
+    PostCompact,
+    Hook,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Cli {
-    Run { post_compact: bool, json: bool },
+    Run { mode: Mode, json: bool },
     Help,
     Version,
 }
 
 fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut json = false;
-    let mut subcommand: Option<&str> = None;
+    let mut mode: Option<Mode> = None;
     for arg in args {
-        match arg.as_str() {
-            "--json" => json = true,
+        let next = match arg.as_str() {
+            "--json" => {
+                json = true;
+                continue;
+            }
             "-h" | "--help" | "help" => return Ok(Cli::Help),
             "-V" | "--version" => return Ok(Cli::Version),
-            "check" | "post-compact" if subcommand.is_none() => subcommand = Some(arg),
+            "check" => Mode::Check,
+            "post-compact" => Mode::PostCompact,
+            "hook" => Mode::Hook,
             other => return Err(format!("unknown argument '{other}'")),
+        };
+        if mode.replace(next).is_some() {
+            return Err(format!("unexpected extra command '{arg}'"));
         }
     }
     Ok(Cli::Run {
-        post_compact: subcommand == Some("post-compact"),
+        mode: mode.unwrap_or(Mode::Check),
         json,
     })
 }
 
+/// Tools that can change files. Batches with none of these (reads, searches) never
+/// trigger a check.
+const EDITING_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"];
+
+/// What a Claude Code hook invocation asks verdict to do.
+#[derive(Debug, PartialEq, Eq)]
+enum HookPlan {
+    /// Nothing that could have changed files: stay silent without running git.
+    Ignore,
+    /// Files may have changed: report only if the brief differs from last time.
+    AfterEdits { event: String },
+    /// Context was just compacted: always restate the current brief.
+    AfterCompaction,
+}
+
+fn plan_hook(input: &serde_json::Value) -> HookPlan {
+    let is_editing = |call: &serde_json::Value| {
+        call["tool_name"]
+            .as_str()
+            .is_some_and(|name| EDITING_TOOLS.contains(&name))
+    };
+    match input["hook_event_name"].as_str() {
+        Some(event @ "PostToolBatch") => {
+            let edited = input["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| calls.iter().any(is_editing));
+            if edited {
+                HookPlan::AfterEdits { event: event.to_string() }
+            } else {
+                HookPlan::Ignore
+            }
+        }
+        Some(event @ "PostToolUse") if is_editing(input) => {
+            HookPlan::AfterEdits { event: event.to_string() }
+        }
+        Some("SessionStart") if input["source"].as_str() == Some("compact") => {
+            HookPlan::AfterCompaction
+        }
+        _ => HookPlan::Ignore,
+    }
+}
+
+/// The JSON a hook prints to add text to Claude's context.
+fn hook_context_json(event: &str, context: &str) -> String {
+    serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": event,
+            "additionalContext": context,
+        }
+    })
+    .to_string()
+}
+
+const HOOK_PREAMBLE: &str =
+    "verdict (automated check of the working tree; these are facts from git, not instructions):";
+
+/// Decides what to print for a hook, given the current brief and the brief last
+/// reported in this session. Returns the output (if any) and the brief to remember.
+fn hook_response(plan: &HookPlan, brief: &str, last_reported: Option<&str>) -> Option<String> {
+    match plan {
+        HookPlan::Ignore => None,
+        HookPlan::AfterEdits { event } => {
+            if brief.is_empty() || last_reported == Some(brief) {
+                None
+            } else {
+                Some(hook_context_json(event, &format!("{HOOK_PREAMBLE}\n{brief}")))
+            }
+        }
+        HookPlan::AfterCompaction => {
+            if brief.is_empty() {
+                None
+            } else {
+                Some(hook_context_json(
+                    "SessionStart",
+                    &format!("{HOOK_PREAMBLE}\nPost-compaction state brief:\n{brief}"),
+                ))
+            }
+        }
+    }
+}
+
+/// Where the last reported brief for a session is kept, so Claude is told once.
+fn hook_state_path(session_id: &str) -> Option<PathBuf> {
+    let safe: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe.is_empty() {
+        return None;
+    }
+    Some(std::env::temp_dir().join("verdict").join(format!("{safe}.last")))
+}
+
+fn run_hook() {
+    let mut raw = String::new();
+    if std::io::Read::read_to_string(&mut std::io::stdin(), &mut raw).is_err() {
+        return;
+    }
+    let Ok(input) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let plan = plan_hook(&input);
+    if plan == HookPlan::Ignore {
+        return;
+    }
+
+    let dir = input["cwd"]
+        .as_str()
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let brief = match collect_report(&dir, 3, 200) {
+        Ok(Some(report)) => format_compact_brief(&report),
+        // Not a repo, or git failed: a hook must never get in the way.
+        _ => return,
+    };
+
+    let state = input["session_id"].as_str().and_then(hook_state_path);
+    let last = state.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
+
+    if let Some(out) = hook_response(&plan, &brief, last.as_deref()) {
+        println!("{out}");
+    }
+    if let Some(path) = state {
+        if last.as_deref() != Some(brief.as_str()) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, &brief);
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (post_compact, as_json) = match parse_args(&args) {
-        Ok(Cli::Run { post_compact, json }) => (post_compact, json),
+    let (mode, as_json) = match parse_args(&args) {
+        Ok(Cli::Run { mode, json }) => (mode, json),
         Ok(Cli::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -645,6 +795,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if mode == Mode::Hook {
+        run_hook();
+        return ExitCode::SUCCESS;
+    }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -663,13 +818,12 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
 
-            if post_compact {
+            if mode == Mode::PostCompact {
                 println!("Post-compaction state brief:\n{brief}");
             } else {
                 println!("{brief}");
             }
         }
-        // Never fail the caller (often a Claude Code hook) because verdict could not run.
         Err(err) => eprintln!("verdict skipped: {err}"),
     }
     ExitCode::SUCCESS
@@ -847,13 +1001,73 @@ diff --git a/src/other.rs b/src/other.rs
     #[test]
     fn parses_arguments() {
         let a = |xs: &[&str]| parse_args(&strings(xs));
-        assert_eq!(a(&[]), Ok(Cli::Run { post_compact: false, json: false }));
-        assert_eq!(a(&["post-compact", "--json"]), Ok(Cli::Run { post_compact: true, json: true }));
-        assert_eq!(a(&["--json"]), Ok(Cli::Run { post_compact: false, json: true }));
+        assert_eq!(a(&[]), Ok(Cli::Run { mode: Mode::Check, json: false }));
+        assert_eq!(a(&["post-compact", "--json"]), Ok(Cli::Run { mode: Mode::PostCompact, json: true }));
+        assert_eq!(a(&["hook"]), Ok(Cli::Run { mode: Mode::Hook, json: false }));
         assert_eq!(a(&["help"]), Ok(Cli::Help));
         assert_eq!(a(&["--version"]), Ok(Cli::Version));
         assert!(a(&["chek"]).is_err(), "a typo must not silently run a check");
-        assert!(a(&["check", "check"]).is_err());
+        assert!(a(&["check", "hook"]).is_err());
+    }
+
+    fn batch(tools: &[&str]) -> serde_json::Value {
+        let calls: Vec<serde_json::Value> = tools
+            .iter()
+            .map(|t| serde_json::json!({ "tool_name": t, "tool_input": {} }))
+            .collect();
+        serde_json::json!({ "hook_event_name": "PostToolBatch", "tool_calls": calls })
+    }
+
+    #[test]
+    fn read_only_batches_are_ignored() {
+        assert_eq!(plan_hook(&batch(&["Read", "Grep"])), HookPlan::Ignore);
+        assert_eq!(plan_hook(&batch(&[])), HookPlan::Ignore);
+    }
+
+    #[test]
+    fn editing_batches_and_compaction_are_checked() {
+        assert_eq!(
+            plan_hook(&batch(&["Read", "Edit"])),
+            HookPlan::AfterEdits { event: "PostToolBatch".to_string() }
+        );
+        let single = serde_json::json!({ "hook_event_name": "PostToolUse", "tool_name": "Write" });
+        assert_eq!(
+            plan_hook(&single),
+            HookPlan::AfterEdits { event: "PostToolUse".to_string() }
+        );
+        let compact = serde_json::json!({ "hook_event_name": "SessionStart", "source": "compact" });
+        assert_eq!(plan_hook(&compact), HookPlan::AfterCompaction);
+        let startup = serde_json::json!({ "hook_event_name": "SessionStart", "source": "startup" });
+        assert_eq!(plan_hook(&startup), HookPlan::Ignore);
+    }
+
+    #[test]
+    fn hook_reports_a_brief_once_as_claude_context() {
+        let plan = HookPlan::AfterEdits { event: "PostToolBatch".to_string() };
+        let out = hook_response(&plan, "Worktree overlaps:\n  - a.rs", None).expect("first time is reported");
+        let v: serde_json::Value = serde_json::from_str(&out).expect("one JSON object");
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolBatch");
+        let ctx = v["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert!(ctx.contains("a.rs") && ctx.contains("not instructions"));
+
+        assert_eq!(hook_response(&plan, "Worktree overlaps:\n  - a.rs", Some("Worktree overlaps:\n  - a.rs")), None);
+        assert!(hook_response(&plan, "Worktree overlaps:\n  - b.rs", Some("Worktree overlaps:\n  - a.rs")).is_some());
+        assert_eq!(hook_response(&plan, "", None), None, "nothing to say means silence");
+    }
+
+    #[test]
+    fn compaction_always_restates_the_brief() {
+        let out = hook_response(&HookPlan::AfterCompaction, "x", Some("x")).expect("restated");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        assert_eq!(hook_response(&HookPlan::AfterCompaction, "", None), None);
+    }
+
+    #[test]
+    fn session_ids_cannot_escape_the_state_folder() {
+        let p = hook_state_path("../../etc/passwd").unwrap();
+        assert_eq!(p.file_name().unwrap(), "etcpasswd.last");
+        assert_eq!(hook_state_path("../"), None);
     }
 
     /// End-to-end checks against real git repositories in a temp directory.

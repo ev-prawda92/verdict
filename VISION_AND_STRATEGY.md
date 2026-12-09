@@ -14,7 +14,7 @@ Rather than introducing another AI dashboard, heavyweight platform, or noisy lin
 ### A. Anti-Complexity & Zero-Friction Posture
 - **Silent by default:** No output or ceremony when no meaningful risk or blind spot is detected.
 - **Zero-config start:** Works out of the box using Git primitives (`git diff`, `git log`, `git worktree`) without requiring heavy upfront configuration.
-- **No workflow hijacking:** Engineers keep their existing editor, terminal, test runner, and Claude Code habits; `verdict` runs via CLI or lifecycle hooks (`PostCompact`, `PostToolBatch`).
+- **No workflow hijacking:** Engineers keep their existing editor, terminal, test runner, and Claude Code habits; `verdict` runs via CLI or lifecycle hooks (`PostToolBatch`, and `SessionStart` after compaction).
 
 ### B. Strict Ground Truth vs. Prose
 - **Deterministic primitives first:** Facts come from Git history, worktree state, diff hunks, and explicit rules—never from guessing or pretending an LLM "knows" what passed.
@@ -31,7 +31,7 @@ Rather than introducing another AI dashboard, heavyweight platform, or noisy lin
 ### D. Phased Build & Validation Strategy
 1. **Phase 1 (Current Prototype):** Deterministic Rust core with unit tests (`cargo test`), worktree collision parsing, co-change analysis, diff hunk parsing, untested-file flagging, and `post-compact` / `--json` output.
 2. **Phase 2 (Real-Repo Calibration):** Run against real repositories and multi-worktree sessions; tune thresholds and ignore rules where false positives appear.
-3. **Phase 3 (Deeper Provenance):** Add symbol/contract boundary checks, real test-execution/coverage provenance tied to changed hunks, and Claude Code hook payload testing (`PostCompact`, `PostToolBatch`, `Stop`).
+3. **Phase 3 (Deeper Provenance):** Add symbol/contract boundary checks, real test-execution/coverage provenance tied to changed hunks, and live testing of the Claude Code hooks (`PostToolBatch`, `SessionStart` on compaction, possibly `Stop`).
 
 ---
 
@@ -59,4 +59,14 @@ cargo build --release
 ```
 
 ### Claude Code Hook Integration (`.claude/hooks/settings.example.json`)
-Wire the compiled binary into `PostCompact` and `PostToolBatch` so Claude Code receives compact signal automatically at compaction and file-edit batch boundaries without manual commands.
+Install the binary on your PATH, then copy the `hooks` block from `.claude/hooks/settings.example.json` into `~/.claude/settings.json` (all projects) or a project's `.claude/settings.json`:
+
+```bash
+cargo install --path .
+```
+
+`verdict hook` reads the hook's JSON on stdin and answers in the JSON form Claude Code passes to Claude (`hookSpecificOutput.additionalContext`). Plain printed text from these events is not documented as reaching Claude.
+
+- **`PostToolBatch`** fires after every batch of tool calls. verdict only runs git when the batch could have changed files (Edit, Write, MultiEdit, NotebookEdit, Bash, PowerShell), and only tells Claude when the brief differs from the last one it reported in that session. A read-only batch, or a repeat of the same warning, stays silent.
+- **`SessionStart` with matcher `compact`** fires right after compaction, and verdict always restates the current brief. `PostCompact` cannot pass text to Claude, so it is not used.
+- verdict always exits 0 in hook mode. If it is not in a git repo, or anything fails, it says nothing rather than getting in the way.
