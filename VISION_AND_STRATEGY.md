@@ -1,0 +1,62 @@
+# `verdict` — Mapped Vision, Design Elements, Strategy & Build Guide
+
+## 1. Mapped Vision
+Coding agents dramatically lower the cost of generating code, which shifts the primary engineering bottleneck from *writing syntax* to **verifying intent, preserving blast-radius awareness, and protecting human attention**.
+
+Rather than introducing another AI dashboard, heavyweight platform, or noisy linter, `verdict` is a **fast, deterministic, zero-friction Rust utility** that sits quietly underneath daily engineering workflows—especially inside Claude Code sessions and multi-worktree setups.
+
+**The North Star:** Stay silent when work is routine, and point directly at high-signal blind spots when something actually matters—freeing cognitive energy for architecture, edge cases, and real design decisions.
+
+---
+
+## 2. Design Elements & Strategy
+
+### A. Anti-Complexity & Zero-Friction Posture
+- **Silent by default:** No output or ceremony when no meaningful risk or blind spot is detected.
+- **Zero-config start:** Works out of the box using Git primitives (`git diff`, `git log`, `git worktree`) without requiring heavy upfront configuration.
+- **No workflow hijacking:** Engineers keep their existing editor, terminal, test runner, and Claude Code habits; `verdict` runs via CLI or lifecycle hooks (`PostCompact`, `PostToolBatch`).
+
+### B. Strict Ground Truth vs. Prose
+- **Deterministic primitives first:** Facts come from Git history, worktree state, diff hunks, and explicit rules—never from guessing or pretending an LLM "knows" what passed.
+- **Honest boundaries:** Clearly distinguish what was observed from what was not checked or remains unverified.
+- **High signal-to-noise bar:** A check that cries wolf frequently destroys trust. Thresholds (such as minimum co-change frequency) filter out one-off noise.
+
+### C. What Earns Trust from Sophisticated Engineers
+1. **Cross-Worktree Collision Awareness:** Detects when a file this worktree has changed is also changed in a sibling worktree, comparing both sides from where their branches diverged (committed, uncommitted and untracked work), so overlaps stay visible after an agent commits.
+2. **Historical Co-Change Coupling:** Mines `git log` history to surface related files outside the current diff that historically change together with edited files.
+3. **Hunk-Scoped Granularity:** Parses `@@` hunk line ranges so analysis stays anchored to actual modified lines rather than treating every touched file uniformly.
+4. **Verification Gap Signalling:** Flags each changed code file that has no matching test change: a test about the same file in the same language, a test in the same folder, or inline tests in the file itself. Only source-code extensions are judged; docs, config, styles and lockfiles are ignored.
+5. **Post-Compaction State Recovery (`post-compact`):** Emits a compact state brief after context compaction so neither the agent nor the engineer loses track of active overlaps, co-change neighbors, or untested changes.
+
+### D. Phased Build & Validation Strategy
+1. **Phase 1 (Current Prototype):** Deterministic Rust core with unit tests (`cargo test`), worktree collision parsing, co-change analysis, diff hunk parsing, untested-file flagging, and `post-compact` / `--json` output.
+2. **Phase 2 (Real-Repo Calibration):** Run against real repositories and multi-worktree sessions; tune thresholds and ignore rules where false positives appear.
+3. **Phase 3 (Deeper Provenance):** Add symbol/contract boundary checks, real test-execution/coverage provenance tied to changed hunks, and Claude Code hook payload testing (`PostCompact`, `PostToolBatch`, `Stop`).
+
+---
+
+## 3. Code & Project Layout for Building
+
+```text
+verdict/
+├── Cargo.toml
+├── VISION_AND_STRATEGY.md
+├── .claude/
+│   └── hooks/
+│       └── settings.example.json
+└── src/
+    └── main.rs
+```
+
+### Build & Test Commands
+```bash
+cd verdict
+cargo test
+cargo build --release
+./target/release/verdict check
+./target/release/verdict post-compact
+./target/release/verdict check --json
+```
+
+### Claude Code Hook Integration (`.claude/hooks/settings.example.json`)
+Wire the compiled binary into `PostCompact` and `PostToolBatch` so Claude Code receives compact signal automatically at compaction and file-edit batch boundaries without manual commands.

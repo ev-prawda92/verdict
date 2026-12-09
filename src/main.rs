@@ -1,0 +1,1000 @@
+use serde::Serialize;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorktreeInfo {
+    pub path: String,
+    pub head: String,
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorktreeCollision {
+    pub file: String,
+    pub other_worktree: String,
+    pub other_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CoChangeHint {
+    pub source_file: String,
+    pub related_file: String,
+    pub co_occurrences: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiffHunk {
+    pub file: String,
+    pub new_start: usize,
+    pub new_lines: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerdictReport {
+    pub worktree_collisions: Vec<WorktreeCollision>,
+    pub co_change_hints: Vec<CoChangeHint>,
+    pub hunks: Vec<DiffHunk>,
+    pub untested_files: Vec<String>,
+}
+
+/// What one sibling worktree and this one have each changed since their branches diverged,
+/// including uncommitted and untracked work on both sides.
+#[derive(Debug, Clone)]
+pub struct SiblingChanges {
+    pub worktree: WorktreeInfo,
+    pub ours: Vec<String>,
+    pub theirs: Vec<String>,
+}
+
+/// Parses `git worktree list --porcelain` into structured worktree entries.
+pub fn parse_worktrees_porcelain(raw: &str) -> Vec<WorktreeInfo> {
+    let mut list = Vec::new();
+    let mut path: Option<String> = None;
+    let mut head: Option<String> = None;
+    let mut branch: Option<String> = None;
+
+    let flush = |path: &mut Option<String>,
+                 head: &mut Option<String>,
+                 branch: &mut Option<String>,
+                 out: &mut Vec<WorktreeInfo>| {
+        if let Some(p) = path.take() {
+            out.push(WorktreeInfo {
+                path: p,
+                head: head.take().unwrap_or_default(),
+                branch: branch.take(),
+            });
+        } else {
+            *head = None;
+            *branch = None;
+        }
+    };
+
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            flush(&mut path, &mut head, &mut branch, &mut list);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            flush(&mut path, &mut head, &mut branch, &mut list);
+            path = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("HEAD ") {
+            head = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            branch = Some(rest.trim().to_string());
+        }
+    }
+
+    flush(&mut path, &mut head, &mut branch, &mut list);
+    list
+}
+
+/// Finds files that both this worktree and a sibling have changed since they diverged.
+pub fn find_worktree_collisions(siblings: &[SiblingChanges]) -> Vec<WorktreeCollision> {
+    let mut collisions = Vec::new();
+
+    for sib in siblings {
+        let ours: HashSet<&str> = sib.ours.iter().map(String::as_str).collect();
+        let theirs: BTreeSet<&str> = sib.theirs.iter().map(String::as_str).collect();
+        for f in theirs {
+            if ours.contains(f) {
+                collisions.push(WorktreeCollision {
+                    file: f.to_string(),
+                    other_worktree: sib.worktree.path.clone(),
+                    other_branch: sib.worktree.branch.clone(),
+                });
+            }
+        }
+    }
+
+    collisions.sort_by(|a, b| {
+        a.file
+            .cmp(&b.file)
+            .then_with(|| a.other_worktree.cmp(&b.other_worktree))
+    });
+    collisions
+}
+
+/// Parses `git log --name-only --pretty=format:---COMMIT---` into commit file sets.
+pub fn parse_commit_histories(raw_log: &str) -> Vec<HashSet<String>> {
+    let mut commits = Vec::new();
+    let mut current = HashSet::new();
+
+    for line in raw_log.lines() {
+        let trimmed = line.trim();
+        if trimmed == "---COMMIT---" {
+            if !current.is_empty() {
+                commits.push(current);
+                current = HashSet::new();
+            }
+            continue;
+        }
+        if !trimmed.is_empty() {
+            current.insert(trimmed.to_string());
+        }
+    }
+
+    if !current.is_empty() {
+        commits.push(current);
+    }
+    commits
+}
+
+/// Finds files outside `current_diff` that co-occur with changed files at least `min_count` times.
+pub fn find_co_changes(
+    current_diff: &[String],
+    commits: &[HashSet<String>],
+    min_count: usize,
+) -> Vec<CoChangeHint> {
+    let diff_set: HashSet<&str> = current_diff.iter().map(String::as_str).collect();
+    let mut pair_counts: HashMap<(String, String), usize> = HashMap::new();
+
+    for commit_files in commits {
+        for changed in &diff_set {
+            if !commit_files.contains(*changed) {
+                continue;
+            }
+            for peer in commit_files {
+                if diff_set.contains(peer.as_str()) {
+                    continue;
+                }
+                let entry = pair_counts
+                    .entry((changed.to_string(), peer.clone()))
+                    .or_insert(0);
+                *entry += 1;
+            }
+        }
+    }
+
+    let mut hints: Vec<CoChangeHint> = pair_counts
+        .into_iter()
+        .filter_map(|((source_file, related_file), co_occurrences)| {
+            if co_occurrences >= min_count {
+                Some(CoChangeHint {
+                    source_file,
+                    related_file,
+                    co_occurrences,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    hints.sort_by(|a, b| {
+        b.co_occurrences
+            .cmp(&a.co_occurrences)
+            .then_with(|| a.source_file.cmp(&b.source_file))
+            .then_with(|| a.related_file.cmp(&b.related_file))
+    });
+    hints
+}
+
+/// A unified diff reduced to what verdict needs.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ParsedDiff {
+    pub hunks: Vec<DiffHunk>,
+    /// Files whose added lines include inline test markers such as `#[test]`.
+    pub inline_test_files: HashSet<String>,
+}
+
+/// Markers that mean a test was written or changed inside a code file.
+const INLINE_TEST_MARKERS: &[&str] = &["#[test]", "#[cfg(test)]", "#[tokio::test]"];
+
+fn has_inline_test_marker(text: &str) -> bool {
+    INLINE_TEST_MARKERS.iter().any(|m| text.contains(m))
+}
+
+/// Parses a unified diff produced with `--src-prefix=a/ --dst-prefix=b/`.
+///
+/// File headers are only read between `diff --git` and the first `@@`, so an added line
+/// whose content happens to start with `++ b/` cannot be mistaken for a new file.
+pub fn parse_diff(raw_diff: &str) -> ParsedDiff {
+    let mut parsed = ParsedDiff::default();
+    let mut current_file: Option<String> = None;
+    let mut in_hunk = false;
+
+    for line in raw_diff.lines() {
+        if line.starts_with("diff --git ") {
+            current_file = None;
+            in_hunk = false;
+            continue;
+        }
+        if !in_hunk {
+            if let Some(path) = line.strip_prefix("+++ b/") {
+                current_file = Some(path.trim_end_matches('\t').to_string());
+                continue;
+            }
+            if line == "+++ /dev/null" {
+                current_file = None;
+                continue;
+            }
+        }
+        if let Some(after_at) = line.strip_prefix("@@ ") {
+            in_hunk = true;
+            let Some(file) = current_file.as_ref() else {
+                continue;
+            };
+            if let Some(plus_part) = after_at.split(" +").nth(1) {
+                let range_token = plus_part.split_whitespace().next().unwrap_or("");
+                let mut parts = range_token.split(',');
+                let start = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let lines_count = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1);
+                parsed.hunks.push(DiffHunk {
+                    file: file.clone(),
+                    new_start: start,
+                    new_lines: lines_count,
+                });
+            }
+            continue;
+        }
+        if in_hunk {
+            if let (Some(added), Some(file)) = (line.strip_prefix('+'), current_file.as_ref()) {
+                if has_inline_test_marker(added) {
+                    parsed.inline_test_files.insert(file.clone());
+                }
+            }
+        }
+    }
+
+    parsed
+}
+
+/// Parses unified diff headers (`+++ b/...` and `@@ -a,b +c,d @@`) into line hunks.
+pub fn parse_diff_hunks(raw_diff: &str) -> Vec<DiffHunk> {
+    parse_diff(raw_diff).hunks
+}
+
+/// Source extensions verdict treats as code. Anything else (docs, config, data, images,
+/// styles, lockfiles) is never flagged as untested.
+const CODE_EXTENSIONS: &[&str] = &[
+    "rs", "go", "py", "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "rb", "java", "kt",
+    "kts", "scala", "swift", "m", "mm", "c", "cc", "cpp", "cxx", "h", "hpp", "cs", "fs", "php",
+    "ex", "exs", "erl", "dart", "lua", "zig", "vue", "svelte",
+];
+
+const TEST_DIRS: &[&str] = &["test", "tests", "__tests__", "spec", "specs", "testing"];
+
+fn split_name(path: &str) -> (&str, &str) {
+    match path.rsplit_once('/') {
+        Some((dir, name)) => (dir, name),
+        None => ("", path),
+    }
+}
+
+fn split_ext(name: &str) -> (&str, &str) {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, ext),
+        _ => (name, ""),
+    }
+}
+
+/// Groups extensions that test each other, so `handler.ts` is covered by
+/// `handler.test.js` but not by `handler_test.go`.
+fn language_family(name: &str) -> String {
+    let ext = split_ext(name).1.to_ascii_lowercase();
+    match ext.as_str() {
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "vue" | "svelte" => "js",
+        "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "m" | "mm" => "c",
+        "java" | "kt" | "kts" | "scala" => "jvm",
+        "ex" | "exs" => "elixir",
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+fn is_code_path(path: &str) -> bool {
+    let (_, name) = split_name(path);
+    let (_, ext) = split_ext(name);
+    let ext = ext.to_ascii_lowercase();
+    CODE_EXTENSIONS.contains(&ext.as_str())
+}
+
+/// The file stem a test file is about: `handler_test.go`, `test_handler.py`,
+/// `handler.test.ts`, `handler_spec.rb` and `HandlerTest.java` all give `handler`.
+/// Returns `None` when the file name itself does not look like a test.
+fn test_subject_stem(name: &str) -> Option<String> {
+    let (stem, _) = split_ext(name);
+    for suffix in ["Tests", "Test", "Spec"] {
+        if let Some(subject) = stem.strip_suffix(suffix) {
+            if subject.chars().last().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+                return Some(subject.to_ascii_lowercase());
+            }
+        }
+    }
+    let lower = stem.to_ascii_lowercase();
+    if let Some(subject) = lower.strip_prefix("test_") {
+        return Some(subject.to_string());
+    }
+    for suffix in ["_tests", "_test", ".test", ".spec", "_spec"] {
+        if let Some(subject) = lower.strip_suffix(suffix) {
+            if !subject.is_empty() {
+                return Some(subject.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_test_path(path: &str) -> bool {
+    let (dir, name) = split_name(path);
+    if dir
+        .split('/')
+        .any(|segment| TEST_DIRS.contains(&segment.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+    let (stem, _) = split_ext(name);
+    let lower_stem = stem.to_ascii_lowercase();
+    lower_stem == "tests" || lower_stem == "test" || lower_stem == "conftest"
+        || test_subject_stem(name).is_some()
+}
+
+/// Changed code files with no matching test change in the diff.
+///
+/// A code file counts as covered when the diff also changes a test file about the same
+/// subject (`handler.rs` and `tests/handler_test.rs`), a test file in the same directory,
+/// or inline tests inside the file itself (`inline_tested`).
+pub fn find_untested_files(changed_paths: &[String], inline_tested: &HashSet<String>) -> Vec<String> {
+    let tests: Vec<&str> = changed_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| is_test_path(p))
+        .collect();
+    let test_subjects: HashSet<(String, String)> = tests
+        .iter()
+        .map(|p| {
+            let (_, name) = split_name(p);
+            let subject =
+                test_subject_stem(name).unwrap_or_else(|| split_ext(name).0.to_ascii_lowercase());
+            (language_family(name), subject)
+        })
+        .collect();
+    let test_dirs: HashSet<&str> = tests.iter().map(|p| split_name(p).0).collect();
+
+    changed_paths
+        .iter()
+        .filter(|p| is_code_path(p) && !is_test_path(p))
+        .filter(|p| !inline_tested.contains(p.as_str()))
+        .filter(|p| {
+            let (dir, name) = split_name(p);
+            let subject = (language_family(name), split_ext(name).0.to_ascii_lowercase());
+            !test_subjects.contains(&subject) && !test_dirs.contains(dir)
+        })
+        .cloned()
+        .collect()
+}
+
+fn short_branch(branch: &str) -> &str {
+    branch.strip_prefix("refs/heads/").unwrap_or(branch)
+}
+
+pub fn format_compact_brief(report: &VerdictReport) -> String {
+    let mut lines = Vec::new();
+
+    if !report.worktree_collisions.is_empty() {
+        lines.push("Worktree overlaps:".to_string());
+        for c in &report.worktree_collisions {
+            let branch = c.other_branch.as_deref().map(short_branch).unwrap_or("detached");
+            lines.push(format!(
+                "  - {} also changed in {} ({branch})",
+                c.file, c.other_worktree
+            ));
+        }
+    }
+
+    if !report.co_change_hints.is_empty() {
+        lines.push("Historical co-change neighbors not in diff:".to_string());
+        for h in report.co_change_hints.iter().take(6) {
+            lines.push(format!(
+                "  - {} -> {} ({} commits)",
+                h.source_file, h.related_file, h.co_occurrences
+            ));
+        }
+    }
+
+    if !report.untested_files.is_empty() {
+        lines.push("Changed code without a matching test change:".to_string());
+        for f in &report.untested_files {
+            lines.push(format!("  - {f}"));
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn run_git_in(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .map_err(|e| format!("git invocation failed: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn lines_of(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Paths compared after resolving symlinks, so `/tmp/x` and `/private/tmp/x` match.
+fn same_path(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// Uncommitted changes (against HEAD, or everything staged when there is no HEAD yet)
+/// plus untracked files, as repo-root-relative paths.
+fn working_changes(root: &Path, has_head: bool) -> Result<Vec<String>, String> {
+    let tracked = if has_head {
+        run_git_in(root, &["diff", "--name-only", "HEAD"])?
+    } else {
+        run_git_in(root, &["ls-files"])?
+    };
+    let untracked = run_git_in(root, &["ls-files", "--others", "--exclude-standard"])?;
+    let mut files: BTreeSet<String> = lines_of(&tracked).into_iter().collect();
+    files.extend(lines_of(&untracked));
+    Ok(files.into_iter().collect())
+}
+
+fn sibling_changes(
+    root: &Path,
+    ours_working: &[String],
+    wt: WorktreeInfo,
+) -> Option<SiblingChanges> {
+    let wt_path = PathBuf::from(&wt.path);
+    if wt.head.is_empty() || !wt_path.exists() {
+        return None;
+    }
+    let mut theirs: BTreeSet<String> = working_changes(&wt_path, true).ok()?.into_iter().collect();
+    let mut ours: BTreeSet<String> = ours_working.iter().cloned().collect();
+
+    // Work the sibling has already committed on its branch still collides with ours,
+    // so compare both sides from where they diverged.
+    if let Ok(base) = run_git_in(root, &["merge-base", "HEAD", &wt.head]) {
+        let base = base.trim();
+        if let Ok(raw) = run_git_in(root, &["diff", "--name-only", base, &wt.head]) {
+            theirs.extend(lines_of(&raw));
+        }
+        if let Ok(raw) = run_git_in(root, &["diff", "--name-only", base, "HEAD"]) {
+            ours.extend(lines_of(&raw));
+        }
+    }
+
+    Some(SiblingChanges {
+        worktree: wt,
+        ours: ours.into_iter().collect(),
+        theirs: theirs.into_iter().collect(),
+    })
+}
+
+/// Builds the report for the repository containing `start_dir`.
+/// Returns `Ok(None)` when `start_dir` is not inside a git work tree.
+fn collect_report(
+    start_dir: &Path,
+    min_co_change: usize,
+    commit_limit: usize,
+) -> Result<Option<VerdictReport>, String> {
+    let root = match run_git_in(start_dir, &["rev-parse", "--show-toplevel"]) {
+        Ok(out) => PathBuf::from(out.trim()),
+        Err(e) if e.starts_with("git invocation failed") => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let has_head = run_git_in(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
+
+    let changed_files = working_changes(&root, has_head)?;
+
+    let parsed = if has_head {
+        let diff_raw = run_git_in(
+            &root,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+            ],
+        )?;
+        parse_diff(&diff_raw)
+    } else {
+        ParsedDiff::default()
+    };
+
+    // Files git has not seen yet are not in the diff: look inside them for inline tests.
+    let mut inline_tested = parsed.inline_test_files.clone();
+    for f in &changed_files {
+        if inline_tested.contains(f) || !is_code_path(f) {
+            continue;
+        }
+        let in_diff = parsed.hunks.iter().any(|h| &h.file == f);
+        if !in_diff {
+            if let Ok(text) = std::fs::read_to_string(root.join(f)) {
+                if has_inline_test_marker(&text) {
+                    inline_tested.insert(f.clone());
+                }
+            }
+        }
+    }
+
+    let co_change_hints = if has_head {
+        let limit_arg = format!("-n{commit_limit}");
+        let log_raw = run_git_in(
+            &root,
+            &["log", &limit_arg, "--name-only", "--pretty=format:---COMMIT---"],
+        )?;
+        let commits = parse_commit_histories(&log_raw);
+        find_co_changes(&changed_files, &commits, min_co_change)
+    } else {
+        Vec::new()
+    };
+
+    let worktree_collisions = if has_head {
+        let wt_raw = run_git_in(&root, &["worktree", "list", "--porcelain"])?;
+        let siblings: Vec<SiblingChanges> = parse_worktrees_porcelain(&wt_raw)
+            .into_iter()
+            .filter(|wt| !same_path(Path::new(&wt.path), &root))
+            .filter_map(|wt| sibling_changes(&root, &changed_files, wt))
+            .collect();
+        find_worktree_collisions(&siblings)
+    } else {
+        Vec::new()
+    };
+
+    // Deleted files have nothing left to test.
+    let live_files: Vec<String> = changed_files
+        .iter()
+        .filter(|f| root.join(f).exists())
+        .cloned()
+        .collect();
+    let untested_files = find_untested_files(&live_files, &inline_tested);
+
+    Ok(Some(VerdictReport {
+        worktree_collisions,
+        co_change_hints,
+        hunks: parsed.hunks,
+        untested_files,
+    }))
+}
+
+const USAGE: &str = "\
+Usage: verdict [check | post-compact] [--json]
+
+  check          Report risky blind spots in the current changes (default).
+  post-compact   Same report, headed as a brief for after context compaction.
+  --json         Print the full report as JSON.
+  -h, --help     Show this help.
+  -V, --version  Show the version.
+
+verdict prints nothing when there is nothing worth your attention.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Cli {
+    Run { post_compact: bool, json: bool },
+    Help,
+    Version,
+}
+
+fn parse_args(args: &[String]) -> Result<Cli, String> {
+    let mut json = false;
+    let mut subcommand: Option<&str> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "-h" | "--help" | "help" => return Ok(Cli::Help),
+            "-V" | "--version" => return Ok(Cli::Version),
+            "check" | "post-compact" if subcommand.is_none() => subcommand = Some(arg),
+            other => return Err(format!("unknown argument '{other}'")),
+        }
+    }
+    Ok(Cli::Run {
+        post_compact: subcommand == Some("post-compact"),
+        json,
+    })
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (post_compact, as_json) = match parse_args(&args) {
+        Ok(Cli::Run { post_compact, json }) => (post_compact, json),
+        Ok(Cli::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Cli::Version) => {
+            println!("verdict {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("verdict: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+    match collect_report(&cwd, 3, 200) {
+        Ok(None) => {}
+        Ok(Some(report)) => {
+            if as_json {
+                if let Ok(serialized) = serde_json::to_string_pretty(&report) {
+                    println!("{serialized}");
+                }
+                return ExitCode::SUCCESS;
+            }
+
+            let brief = format_compact_brief(&report);
+            if brief.is_empty() {
+                return ExitCode::SUCCESS;
+            }
+
+            if post_compact {
+                println!("Post-compaction state brief:\n{brief}");
+            } else {
+                println!("{brief}");
+            }
+        }
+        // Never fail the caller (often a Claude Code hook) because verdict could not run.
+        Err(err) => eprintln!("verdict skipped: {err}"),
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn wt(path: &str, branch: &str) -> WorktreeInfo {
+        WorktreeInfo {
+            path: path.to_string(),
+            head: "abc123".to_string(),
+            branch: Some(format!("refs/heads/{branch}")),
+        }
+    }
+
+    #[test]
+    fn detects_collision_across_other_worktrees() {
+        let collisions = find_worktree_collisions(&[SiblingChanges {
+            worktree: wt("/repo-wt-billing", "feat/billing"),
+            ours: strings(&["src/auth/token.rs", "src/ui/app.tsx"]),
+            theirs: strings(&["src/auth/token.rs", "src/billing.rs"]),
+        }]);
+        assert_eq!(collisions.len(), 1);
+        assert_eq!(collisions[0].file, "src/auth/token.rs");
+    }
+
+    #[test]
+    fn no_collision_when_files_differ() {
+        let collisions = find_worktree_collisions(&[SiblingChanges {
+            worktree: wt("/repo-wt", "feat/x"),
+            ours: strings(&["a.rs"]),
+            theirs: strings(&["b.rs"]),
+        }]);
+        assert!(collisions.is_empty());
+    }
+
+    #[test]
+    fn parses_worktrees_including_bare_and_detached() {
+        let raw = "worktree /repo\nbare\n\nworktree /repo-main\nHEAD abc\nbranch refs/heads/main\n\nworktree /repo-x\nHEAD def\ndetached\n";
+        let list = parse_worktrees_porcelain(raw);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].head, "");
+        assert_eq!(list[1].branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(list[2].branch, None);
+    }
+
+    #[test]
+    fn parses_hunk_line_ranges() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -10,4 +12,7 @@ fn handler() {
+";
+        let hunks = parse_diff_hunks(diff);
+        assert_eq!(
+            hunks,
+            vec![DiffHunk {
+                file: "src/lib.rs".to_string(),
+                new_start: 12,
+                new_lines: 7,
+            }]
+        );
+    }
+
+    #[test]
+    fn added_line_that_looks_like_a_header_does_not_switch_file() {
+        let diff = "\
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,1 +1,2 @@
++++ b/evil.rs
+@@ -5,1 +6,1 @@
+";
+        let hunks = parse_diff_hunks(diff);
+        assert_eq!(hunks.len(), 2);
+        assert!(hunks.iter().all(|h| h.file == "a.rs"));
+    }
+
+    #[test]
+    fn finds_inline_tests_in_added_lines() {
+        let diff = "\
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,1 +1,3 @@
++#[test]
++fn works() {}
+diff --git a/src/other.rs b/src/other.rs
+--- a/src/other.rs
++++ b/src/other.rs
+@@ -1,1 +1,2 @@
+-#[test]
++fn plain() {}
+";
+        let parsed = parse_diff(diff);
+        assert!(parsed.inline_test_files.contains("src/lib.rs"));
+        assert!(!parsed.inline_test_files.contains("src/other.rs"));
+    }
+
+    #[test]
+    fn suppresses_low_frequency_co_changes() {
+        let log = "---COMMIT---\na.rs\nb.rs\n---COMMIT---\na.rs\nb.rs\n---COMMIT---\na.rs\nc.rs\n";
+        let commits = parse_commit_histories(log);
+        let hints = find_co_changes(&["a.rs".to_string()], &commits, 3);
+        assert!(hints.is_empty());
+    }
+
+    #[test]
+    fn recognises_test_files_across_languages() {
+        for p in [
+            "svc/handler_test.go",
+            "src/__tests__/a.js",
+            "pkg/test_x.py",
+            "spec/models/user_spec.rb",
+            "src/a.test.ts",
+            "web/a.spec.tsx",
+            "src/test/java/com/x/UserServiceTest.java",
+            "tests/api.rs",
+            "test/scheduling.test.ts",
+            "conftest.py",
+        ] {
+            assert!(is_test_path(p), "{p} should be a test");
+        }
+        for p in ["src/latest.rs", "src/contest.py", "src/testimony.go", "src/Attest.java"] {
+            assert!(!is_test_path(p), "{p} should not be a test");
+        }
+    }
+
+    #[test]
+    fn untested_is_judged_per_file() {
+        let changed = strings(&[
+            "src/api/handler.rs",
+            "src/billing/invoice.rs",
+            "tests/handler_test.rs",
+            "README.md",
+            "Cargo.lock",
+            "web/styles.css",
+        ]);
+        assert_eq!(
+            find_untested_files(&changed, &HashSet::new()),
+            strings(&["src/billing/invoice.rs"])
+        );
+    }
+
+    #[test]
+    fn same_name_test_in_another_language_does_not_cover() {
+        let changed = strings(&["src/api/handler.rs", "svc/handler_test.go", "web/a.ts", "web/__tests__/a.test.js"]);
+        assert_eq!(
+            find_untested_files(&changed, &HashSet::new()),
+            strings(&["src/api/handler.rs"])
+        );
+    }
+
+    #[test]
+    fn test_in_same_directory_covers_code() {
+        let changed = strings(&["svc/handler.go", "svc/router_test.go"]);
+        assert!(find_untested_files(&changed, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn inline_tests_cover_their_own_file() {
+        let changed = strings(&["src/main.rs", "src/lib.rs"]);
+        let inline: HashSet<String> = ["src/main.rs".to_string()].into_iter().collect();
+        assert_eq!(find_untested_files(&changed, &inline), strings(&["src/lib.rs"]));
+    }
+
+    #[test]
+    fn parses_arguments() {
+        let a = |xs: &[&str]| parse_args(&strings(xs));
+        assert_eq!(a(&[]), Ok(Cli::Run { post_compact: false, json: false }));
+        assert_eq!(a(&["post-compact", "--json"]), Ok(Cli::Run { post_compact: true, json: true }));
+        assert_eq!(a(&["--json"]), Ok(Cli::Run { post_compact: false, json: true }));
+        assert_eq!(a(&["help"]), Ok(Cli::Help));
+        assert_eq!(a(&["--version"]), Ok(Cli::Version));
+        assert!(a(&["chek"]).is_err(), "a typo must not silently run a check");
+        assert!(a(&["check", "check"]).is_err());
+    }
+
+    /// End-to-end checks against real git repositories in a temp directory.
+    mod real_git {
+        use super::super::*;
+        use std::fs;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+        struct Sandbox(PathBuf);
+        impl Drop for Sandbox {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn sandbox() -> Sandbox {
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!("verdict-test-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Sandbox(dir)
+        }
+
+        fn git(dir: &Path, args: &[&str]) {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        fn write(dir: &Path, rel: &str, text: &str) {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        }
+
+        /// A repo with one commit and a sibling worktree on `feat/other`.
+        fn repo_with_sibling() -> (Sandbox, PathBuf, PathBuf) {
+            let sb = sandbox();
+            let main = sb.0.join("repo");
+            let other = sb.0.join("repo-wt");
+            fs::create_dir_all(&main).unwrap();
+            git(&main, &["init", "-q", "-b", "main"]);
+            write(&main, "src/api/handler.rs", "fn a() {}\n");
+            write(&main, "src/api/schema.rs", "fn b() {}\n");
+            git(&main, &["add", "-A"]);
+            git(&main, &["commit", "-qm", "init"]);
+            git(&main, &["worktree", "add", "-q", other.to_str().unwrap(), "-b", "feat/other"]);
+            (sb, main, other)
+        }
+
+        fn report(dir: &Path) -> VerdictReport {
+            collect_report(dir, 3, 200).unwrap().expect("inside a repo")
+        }
+
+        #[test]
+        fn running_from_a_subfolder_does_not_collide_with_itself() {
+            let (_sb, main, _other) = repo_with_sibling();
+            write(&main, "src/api/handler.rs", "fn a() { 1 }\n");
+            let r = report(&main.join("src/api"));
+            assert!(r.worktree_collisions.is_empty(), "{:?}", r.worktree_collisions);
+            assert_eq!(r.untested_files, vec!["src/api/handler.rs".to_string()]);
+        }
+
+        #[test]
+        fn untracked_files_are_seen() {
+            let (_sb, main, _other) = repo_with_sibling();
+            write(&main, "src/api/new_module.rs", "fn n() {}\n");
+            let r = report(&main);
+            assert_eq!(r.untested_files, vec!["src/api/new_module.rs".to_string()]);
+
+            write(&main, "tests/new_module_test.rs", "#[test] fn t() {}\n");
+            assert!(report(&main).untested_files.is_empty());
+        }
+
+        #[test]
+        fn untracked_file_with_inline_tests_counts_as_tested() {
+            let (_sb, main, _other) = repo_with_sibling();
+            write(&main, "src/fresh.rs", "fn f() {}\n#[cfg(test)]\nmod tests {}\n");
+            assert!(report(&main).untested_files.is_empty());
+        }
+
+        #[test]
+        fn sibling_uncommitted_and_committed_work_both_collide() {
+            let (_sb, main, other) = repo_with_sibling();
+            write(&main, "src/api/handler.rs", "fn a() { 1 }\n");
+
+            write(&other, "src/api/handler.rs", "fn a() { 2 }\n");
+            assert_eq!(report(&main).worktree_collisions.len(), 1);
+
+            git(&other, &["commit", "-qam", "other agent work"]);
+            let r = report(&main);
+            assert_eq!(r.worktree_collisions.len(), 1, "committed sibling work was missed");
+            assert_eq!(r.worktree_collisions[0].other_branch.as_deref(), Some("refs/heads/feat/other"));
+        }
+
+        #[test]
+        fn our_committed_work_still_collides() {
+            let (_sb, main, other) = repo_with_sibling();
+            write(&other, "src/api/schema.rs", "fn b() { 2 }\n");
+            write(&main, "src/api/schema.rs", "fn b() { 1 }\n");
+            git(&main, &["commit", "-qam", "ours"]);
+            assert_eq!(report(&main).worktree_collisions.len(), 1);
+        }
+
+        #[test]
+        fn merged_sibling_branch_is_quiet() {
+            let (_sb, main, other) = repo_with_sibling();
+            write(&other, "src/api/handler.rs", "fn a() { 2 }\n");
+            git(&other, &["commit", "-qam", "other"]);
+            git(&main, &["merge", "-q", "--ff-only", "feat/other"]);
+            write(&main, "src/api/handler.rs", "fn a() { 3 }\n");
+            assert!(report(&main).worktree_collisions.is_empty());
+        }
+
+        #[test]
+        fn deleted_files_are_not_flagged_as_untested() {
+            let (_sb, main, _other) = repo_with_sibling();
+            fs::remove_file(main.join("src/api/schema.rs")).unwrap();
+            assert!(report(&main).untested_files.is_empty());
+        }
+
+        #[test]
+        fn empty_repo_reports_without_error() {
+            let sb = sandbox();
+            git(&sb.0, &["init", "-q"]);
+            write(&sb.0, "src/lib.rs", "fn x() {}\n");
+            let r = collect_report(&sb.0, 3, 200).unwrap().unwrap();
+            assert_eq!(r.untested_files, vec!["src/lib.rs".to_string()]);
+        }
+
+        #[test]
+        fn outside_a_repo_is_silent() {
+            let sb = sandbox();
+            assert_eq!(collect_report(&sb.0, 3, 200).unwrap(), None);
+        }
+    }
+}

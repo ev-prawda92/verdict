@@ -1,0 +1,25 @@
+{
+  "hooks": {
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/verdict/target/release/verdict post-compact"
+          }
+        ]
+      }
+    ],
+    "PostToolBatch": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/verdict/target/release/verdict"
+          }
+        ]
+      }
+    ]
+  }
+}
