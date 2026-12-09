@@ -25,7 +25,7 @@ Rather than introducing another AI dashboard, heavyweight platform, or noisy lin
 1. **Cross-Worktree Collision Awareness:** Detects when a file this worktree has changed is also changed in a sibling worktree, comparing both sides from where their branches diverged (committed, uncommitted and untracked work), so overlaps stay visible after an agent commits.
 2. **Historical Co-Change Coupling:** Mines `git log` history to surface related files outside the current diff that historically change together with edited files.
 3. **Hunk-Scoped Granularity:** Parses `@@` hunk line ranges so analysis stays anchored to actual modified lines rather than treating every touched file uniformly.
-4. **Verification Gap Signalling:** Flags each changed code file that has no matching test change: a test about the same file in the same language, a test in the same folder, or inline tests in the file itself. Only source-code extensions are judged; docs, config, styles and lockfiles are ignored.
+4. **Verification Gap Signalling:** Flags each changed code file that no test change in the diff could cover: a test in the part of the tree the code lives in (`activerecord/test/` covers `activerecord/`, a root `tests/` covers everything), a test about the same file in the same language, or inline tests in the file itself. See `CALIBRATION.md` for how this behaves on large open-source projects. Only source-code extensions are judged; docs, config, styles and lockfiles are ignored.
 5. **Post-Compaction State Recovery (`post-compact`):** Emits a compact state brief after context compaction so neither the agent nor the engineer loses track of active overlaps, co-change neighbors, or untested changes.
 
 ### D. Phased Build & Validation Strategy

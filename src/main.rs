@@ -373,6 +373,11 @@ fn language_family(name: &str) -> String {
 
 fn is_code_path(path: &str) -> bool {
     let (_, name) = split_name(path);
+    let lower = name.to_ascii_lowercase();
+    // Type declarations describe code but contain none to test.
+    if [".d.ts", ".d.mts", ".d.cts"].iter().any(|ext| lower.ends_with(ext)) {
+        return false;
+    }
     let (_, ext) = split_ext(name);
     let ext = ext.to_ascii_lowercase();
     CODE_EXTENSIONS.contains(&ext.as_str())
@@ -394,7 +399,7 @@ fn test_subject_stem(name: &str) -> Option<String> {
     if let Some(subject) = lower.strip_prefix("test_") {
         return Some(subject.to_string());
     }
-    for suffix in ["_tests", "_test", ".test", ".spec", "_spec"] {
+    for suffix in ["_tests", "_test", ".test", ".spec", "_spec", "-test", "-spec", "-tests"] {
         if let Some(subject) = lower.strip_suffix(suffix) {
             if !subject.is_empty() {
                 return Some(subject.to_string());
@@ -418,11 +423,36 @@ fn is_test_path(path: &str) -> bool {
         || test_subject_stem(name).is_some()
 }
 
-/// Changed code files with no matching test change in the diff.
+/// The part of the tree a test file looks after: everything above its first test
+/// folder (`activerecord/test/cases/x_test.rb` -> `activerecord`,
+/// `src/__tests__/a-test.js` -> `src`, root `tests/` -> the whole repo), or its own
+/// folder when the test sits beside the code (`pkg/proxy/proxier_test.go` -> `pkg/proxy`).
+fn test_home(test_path: &str) -> &str {
+    let (dir, _) = split_name(test_path);
+    let mut end = 0;
+    for segment in dir.split('/') {
+        if TEST_DIRS.contains(&segment.to_ascii_lowercase().as_str()) {
+            return if end == 0 { "" } else { &dir[..end - 1] };
+        }
+        end += segment.len() + 1;
+    }
+    dir
+}
+
+fn is_within(dir: &str, home: &str) -> bool {
+    home.is_empty()
+        || dir == home
+        || (dir.len() > home.len() && dir.starts_with(home) && dir.as_bytes()[home.len()] == b'/')
+}
+
+/// Changed code files with no test change in the diff that could cover them.
 ///
-/// A code file counts as covered when the diff also changes a test file about the same
-/// subject (`handler.rs` and `tests/handler_test.rs`), a test file in the same directory,
-/// or inline tests inside the file itself (`inline_tested`).
+/// A code file counts as covered when the diff also changes:
+/// - a test in the part of the tree the code lives in ([`test_home`]): tests are
+///   usually named by behaviour, not by file, so any test beside the code counts;
+/// - a test about the same file in the same language (`handler.rs` and
+///   `tests/handler_test.rs`), wherever it lives; or
+/// - inline tests inside the file itself (`inline_tested`).
 pub fn find_untested_files(changed_paths: &[String], inline_tested: &HashSet<String>) -> Vec<String> {
     let tests: Vec<&str> = changed_paths
         .iter()
@@ -438,7 +468,7 @@ pub fn find_untested_files(changed_paths: &[String], inline_tested: &HashSet<Str
             (language_family(name), subject)
         })
         .collect();
-    let test_dirs: HashSet<&str> = tests.iter().map(|p| split_name(p).0).collect();
+    let test_homes: Vec<&str> = tests.iter().map(|p| test_home(p)).collect();
 
     changed_paths
         .iter()
@@ -447,7 +477,7 @@ pub fn find_untested_files(changed_paths: &[String], inline_tested: &HashSet<Str
         .filter(|p| {
             let (dir, name) = split_name(p);
             let subject = (language_family(name), split_ext(name).0.to_ascii_lowercase());
-            !test_subjects.contains(&subject) && !test_dirs.contains(dir)
+            !test_subjects.contains(&subject) && !test_homes.iter().any(|home| is_within(dir, home))
         })
         .cloned()
         .collect()
@@ -1044,12 +1074,17 @@ diff --git a/src/other.rs b/src/other.rs
         assert!(is_noise_file("vendor/lib/x.go") && !is_noise_file("src/vendors.rs"));
     }
 
-    /// Replays real history to measure how useful co-change hints are.
-    /// For each recent commit with 2 to 30 files, every file in it is given to
-    /// `find_co_changes` alone, with only older commits as history. A hint is a hit
-    /// when the related file really was in that same commit.
+    /// Replays real history to measure what verdict would do for developers.
     ///
-    /// VERDICT_CALIBRATE_REPO=/path/to/repo cargo test --release calibrate -- --ignored --nocapture
+    /// Partial edits: for each recent commit with 2 to 30 files, every file in it is
+    /// given to `find_co_changes` alone, with only older commits as history. A hint is
+    /// right when the related file really was in that same commit.
+    ///
+    /// Finished commits: each commit with 1 to 30 files is checked as a whole, as if it
+    /// were the diff about to be committed: how often would verdict speak up?
+    ///
+    /// VERDICT_CALIBRATE_REPO=/path/to/repo [VERDICT_CALIBRATE_SAMPLES=300] \
+    ///   cargo test --release calibrate -- --ignored --nocapture
     #[test]
     #[ignore]
     fn calibrate() {
@@ -1057,27 +1092,32 @@ diff --git a/src/other.rs b/src/other.rs
             eprintln!("set VERDICT_CALIBRATE_REPO");
             return;
         };
-        let samples = 300;
+        let samples: usize = std::env::var("VERDICT_CALIBRATE_SAMPLES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300);
         let window = 200;
         let log = run_git_in(
             Path::new(&repo),
-            &["log", "--no-merges", &format!("-n{}", samples + window), "--name-only", "--pretty=format:---COMMIT---"],
+            &["log", "--no-merges", "--no-renames", &format!("-n{}", samples + window), "--name-only", "--pretty=format:---COMMIT---"],
         )
         .unwrap();
         let commits = parse_commit_histories(&log);
+        let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
+        let sampled = samples.min(commits.len().saturating_sub(1));
+        let history_of = |i: usize| &commits[i + 1..(i + 1 + window).min(commits.len())];
+
         let old = CoChangeConfig { min_count: 3, min_confidence: 0.0, max_commit_files: usize::MAX, skip_noise_files: false };
         for (label, cfg) in [("before", old), ("after", CoChangeConfig::default())] {
             let (mut queries, mut queries_with_hints, mut hints_total, mut hits) = (0, 0, 0, 0);
-            for i in 0..samples.min(commits.len().saturating_sub(1)) {
+            for i in 0..sampled {
                 let target = &commits[i];
                 if target.len() < 2 || target.len() > 30 {
                     continue;
                 }
-                let end = (i + 1 + window).min(commits.len());
-                let history = &commits[i + 1..end];
                 for f in target {
                     queries += 1;
-                    let hints = find_co_changes(&[f.clone()], history, &cfg);
+                    let hints = find_co_changes(&[f.clone()], history_of(i), &cfg);
                     let shown: Vec<_> = hints.iter().take(6).collect();
                     if !shown.is_empty() {
                         queries_with_hints += 1;
@@ -1086,12 +1126,69 @@ diff --git a/src/other.rs b/src/other.rs
                     hits += shown.iter().filter(|h| target.contains(&h.related_file)).count();
                 }
             }
-            let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
             println!(
-                "{label:>6}: {queries} file checks, {:.0}% got hints, {hints_total} hints shown, {:.0}% of hints were right",
+                "PARTIAL {label}: {queries} file checks, {:.0}% got hints, {hints_total} hints shown, {:.0}% of hints were right",
                 pct(queries_with_hints, queries),
                 pct(hits, hints_total)
             );
+        }
+
+        let cfg = CoChangeConfig::default();
+        let (mut finished, mut code_commits, mut cochange_alarm, mut untested, mut untested_despite_tests, mut any) =
+            (0, 0, 0, 0, 0, 0);
+        let mut untested_any_rule = 0;
+        let mut examples: Vec<Vec<String>> = Vec::new();
+        for i in 0..sampled {
+            let target = &commits[i];
+            if target.len() > 30 {
+                continue;
+            }
+            finished += 1;
+            let files: Vec<String> = {
+                let mut v: Vec<String> = target.iter().cloned().collect();
+                v.sort();
+                v
+            };
+            let touches_code = files.iter().any(|f| is_code_path(f) && !is_test_path(f));
+            if touches_code {
+                code_commits += 1;
+            }
+            let co = !find_co_changes(&files, history_of(i), &cfg).is_empty();
+            let un = find_untested_files(&files, &HashSet::new());
+            let has_tests = files.iter().any(|f| is_test_path(f));
+            if touches_code && !has_tests {
+                untested_any_rule += 1;
+            }
+            if co {
+                cochange_alarm += 1;
+            }
+            if !un.is_empty() {
+                untested += 1;
+                if files.iter().any(|f| is_test_path(f)) {
+                    untested_despite_tests += 1;
+                    if examples.len() < 6 {
+                        examples.push(files.clone());
+                    }
+                }
+            }
+            if co || !un.is_empty() {
+                any += 1;
+            }
+        }
+        println!(
+            "FINISHED: {finished} commits, {code_commits} touch code | spoke up on {:.0}% | co-change on {:.0}% | untested on {:.0}% of code commits | untested though the commit had tests: {:.0}% of code commits",
+            pct(any, finished),
+            pct(cochange_alarm, finished),
+            pct(untested, code_commits),
+            pct(untested_despite_tests, code_commits)
+        );
+        println!(
+            "UNTESTED rules: 'no test anywhere in commit' flags {:.0}% of code commits; current rule flags {:.0}%",
+            pct(untested_any_rule, code_commits),
+            pct(untested, code_commits)
+        );
+        for files in examples {
+            println!("EXAMPLE flagged despite tests: {}", files.join("  "));
         }
     }
 
@@ -1117,11 +1214,11 @@ diff --git a/src/other.rs b/src/other.rs
     }
 
     #[test]
-    fn untested_is_judged_per_file() {
+    fn untested_is_judged_per_area() {
         let changed = strings(&[
             "src/api/handler.rs",
+            "src/api/handler_test.rs",
             "src/billing/invoice.rs",
-            "tests/handler_test.rs",
             "README.md",
             "Cargo.lock",
             "web/styles.css",
@@ -1130,6 +1227,41 @@ diff --git a/src/other.rs b/src/other.rs
             find_untested_files(&changed, &HashSet::new()),
             strings(&["src/billing/invoice.rs"])
         );
+    }
+
+    #[test]
+    fn test_home_follows_common_layouts() {
+        assert_eq!(test_home("tests/annotations/tests.py"), "");
+        assert_eq!(test_home("activerecord/test/cases/finder_test.rb"), "activerecord");
+        assert_eq!(test_home("packages/react-reconciler/src/__tests__/Activity-test.js"), "packages/react-reconciler/src");
+        assert_eq!(test_home("pkg/proxy/nftables/proxier_test.go"), "pkg/proxy/nftables");
+        assert_eq!(test_home("src/vs/platform/agentHost/test/node/x.test.ts"), "src/vs/platform/agentHost");
+    }
+
+    #[test]
+    fn tests_cover_the_code_they_sit_beside() {
+        let covered = |files: &[&str]| find_untested_files(&strings(files), &HashSet::new());
+        // Django: one root tests/ folder, tests named by feature.
+        assert!(covered(&["django/db/models/sql/query.py", "tests/annotations/tests.py"]).is_empty());
+        // Rails: a mirrored test tree per component.
+        assert!(covered(&["activerecord/lib/active_record/enum.rb", "activerecord/test/cases/enum_test.rb"]).is_empty());
+        assert_eq!(
+            covered(&["activestorage/lib/x.rb", "activerecord/test/cases/enum_test.rb"]),
+            strings(&["activestorage/lib/x.rb"])
+        );
+        // React: __tests__ beside the code, -test suffix.
+        assert!(covered(&[
+            "packages/react-reconciler/src/ReactFiberWorkLoop.js",
+            "packages/react-reconciler/src/__tests__/Activity-test.js",
+        ])
+        .is_empty());
+        // Go: tests beside the code cover that package only.
+        assert_eq!(
+            covered(&["pkg/proxy/metrics/metrics.go", "pkg/proxy/nftables/proxier.go", "pkg/proxy/nftables/proxier_test.go"]),
+            strings(&["pkg/proxy/metrics/metrics.go"])
+        );
+        assert!(!is_within("srcx/a", "src") && is_within("src/a/b", "src"));
+        assert!(covered(&["src/types/flow-parser.d.ts"]).is_empty(), "type declarations need no tests");
     }
 
     #[test]
