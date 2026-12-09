@@ -21,7 +21,57 @@ pub struct WorktreeCollision {
 pub struct CoChangeHint {
     pub source_file: String,
     pub related_file: String,
+    /// Commits that changed both files.
     pub co_occurrences: usize,
+    /// Commits that changed the source file (after skipping very large commits).
+    pub source_commits: usize,
+}
+
+/// How strict the co-change check is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoChangeConfig {
+    /// The pair must have changed together at least this many times.
+    pub min_count: usize,
+    /// ...and in at least this share of the commits that changed the source file.
+    pub min_confidence: f64,
+    /// Commits touching more files than this (mass renames, formatting, dependency
+    /// bumps) say nothing about which files belong together, so they are skipped.
+    pub max_commit_files: usize,
+    /// Skip lockfiles, changelogs and generated or vendored files.
+    pub skip_noise_files: bool,
+}
+
+impl Default for CoChangeConfig {
+    fn default() -> Self {
+        Self {
+            min_count: 3,
+            min_confidence: 0.5,
+            max_commit_files: 30,
+            skip_noise_files: true,
+        }
+    }
+}
+
+const NOISE_FILE_NAMES: &[&str] = &[
+    "cargo.lock", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml",
+    "bun.lockb", "bun.lock", "poetry.lock", "pipfile.lock", "uv.lock", "gemfile.lock", "go.sum",
+    "composer.lock", "podfile.lock", "package.resolved", "flake.lock", "mix.lock", "pubspec.lock",
+];
+const NOISE_DIRS: &[&str] = &["dist", "build", "vendor", "node_modules", "target", "__generated__"];
+
+/// Files that change alongside everything and so say nothing about what belongs together.
+fn is_noise_file(path: &str) -> bool {
+    let (dir, name) = split_name(path);
+    let lower = name.to_ascii_lowercase();
+    NOISE_FILE_NAMES.contains(&lower.as_str())
+        || lower.starts_with("changelog")
+        || lower.starts_with("changes.")
+        || lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".map")
+        || dir
+            .split('/')
+            .any(|segment| NOISE_DIRS.contains(&segment.to_ascii_lowercase().as_str()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -141,50 +191,61 @@ pub fn parse_commit_histories(raw_log: &str) -> Vec<HashSet<String>> {
     commits
 }
 
-/// Finds files outside `current_diff` that co-occur with changed files at least `min_count` times.
+/// Finds files outside `current_diff` that usually change together with a changed file:
+/// at least `min_count` times, and in at least `min_confidence` of that file's commits.
 pub fn find_co_changes(
     current_diff: &[String],
     commits: &[HashSet<String>],
-    min_count: usize,
+    config: &CoChangeConfig,
 ) -> Vec<CoChangeHint> {
-    let diff_set: HashSet<&str> = current_diff.iter().map(String::as_str).collect();
-    let mut pair_counts: HashMap<(String, String), usize> = HashMap::new();
+    let noise = |p: &str| config.skip_noise_files && is_noise_file(p);
+    let diff_set: HashSet<&str> = current_diff
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !noise(p))
+        .collect();
+    let mut source_counts: HashMap<&str, usize> = HashMap::new();
+    let mut pair_counts: HashMap<(&str, &str), usize> = HashMap::new();
 
     for commit_files in commits {
+        if commit_files.len() > config.max_commit_files {
+            continue;
+        }
         for changed in &diff_set {
             if !commit_files.contains(*changed) {
                 continue;
             }
+            *source_counts.entry(changed).or_insert(0) += 1;
             for peer in commit_files {
-                if diff_set.contains(peer.as_str()) {
+                if diff_set.contains(peer.as_str()) || noise(peer) {
                     continue;
                 }
-                let entry = pair_counts
-                    .entry((changed.to_string(), peer.clone()))
-                    .or_insert(0);
-                *entry += 1;
+                *pair_counts.entry((changed, peer.as_str())).or_insert(0) += 1;
             }
         }
     }
 
     let mut hints: Vec<CoChangeHint> = pair_counts
         .into_iter()
-        .filter_map(|((source_file, related_file), co_occurrences)| {
-            if co_occurrences >= min_count {
-                Some(CoChangeHint {
-                    source_file,
-                    related_file,
+        .filter_map(|((source, related), co_occurrences)| {
+            let source_commits = source_counts.get(source).copied().unwrap_or(0);
+            let confidence = co_occurrences as f64 / source_commits.max(1) as f64;
+            (co_occurrences >= config.min_count && confidence >= config.min_confidence).then(|| {
+                CoChangeHint {
+                    source_file: source.to_string(),
+                    related_file: related.to_string(),
                     co_occurrences,
-                })
-            } else {
-                None
-            }
+                    source_commits,
+                }
+            })
         })
         .collect();
 
+    // Strongest coupling first: share of the source's commits, then raw count.
     hints.sort_by(|a, b| {
-        b.co_occurrences
-            .cmp(&a.co_occurrences)
+        (b.co_occurrences * a.source_commits)
+            .cmp(&(a.co_occurrences * b.source_commits))
+            .then_with(|| b.co_occurrences.cmp(&a.co_occurrences))
             .then_with(|| a.source_file.cmp(&b.source_file))
             .then_with(|| a.related_file.cmp(&b.related_file))
     });
@@ -414,8 +475,8 @@ pub fn format_compact_brief(report: &VerdictReport) -> String {
         lines.push("Historical co-change neighbors not in diff:".to_string());
         for h in report.co_change_hints.iter().take(6) {
             lines.push(format!(
-                "  - {} -> {} ({} commits)",
-                h.source_file, h.related_file, h.co_occurrences
+                "  - {} -> {} (changed together in {} of {} commits)",
+                h.source_file, h.related_file, h.co_occurrences, h.source_commits
             ));
         }
     }
@@ -559,7 +620,15 @@ fn collect_report(
             &["log", &limit_arg, "--name-only", "--pretty=format:---COMMIT---"],
         )?;
         let commits = parse_commit_histories(&log_raw);
-        find_co_changes(&changed_files, &commits, min_co_change)
+        let config = CoChangeConfig {
+            min_count: min_co_change,
+            ..CoChangeConfig::default()
+        };
+        // A file that no longer exists cannot be the one you forgot to change.
+        find_co_changes(&changed_files, &commits, &config)
+            .into_iter()
+            .filter(|h| root.join(&h.related_file).exists())
+            .collect()
     } else {
         Vec::new()
     };
@@ -935,8 +1004,95 @@ diff --git a/src/other.rs b/src/other.rs
     fn suppresses_low_frequency_co_changes() {
         let log = "---COMMIT---\na.rs\nb.rs\n---COMMIT---\na.rs\nb.rs\n---COMMIT---\na.rs\nc.rs\n";
         let commits = parse_commit_histories(log);
-        let hints = find_co_changes(&["a.rs".to_string()], &commits, 3);
+        let hints = find_co_changes(&["a.rs".to_string()], &commits, &CoChangeConfig::default());
         assert!(hints.is_empty());
+    }
+
+    fn commits_of(sets: &[&[&str]]) -> Vec<HashSet<String>> {
+        sets.iter()
+            .map(|files| files.iter().map(|f| f.to_string()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn reports_files_that_usually_change_together() {
+        let commits = commits_of(&[&["api.rs", "schema.rs"], &["api.rs", "schema.rs"], &["api.rs", "schema.rs"], &["api.rs"]]);
+        let hints = find_co_changes(&["api.rs".to_string()], &commits, &CoChangeConfig::default());
+        assert_eq!(hints.len(), 1);
+        assert_eq!((hints[0].co_occurrences, hints[0].source_commits), (3, 4));
+    }
+
+    #[test]
+    fn busy_file_with_occasional_partner_is_not_reported() {
+        // main.rs changed in 20 commits; util.rs joined it only 3 times (15%).
+        let mut sets: Vec<&[&str]> = vec![&["main.rs", "util.rs"]; 3];
+        sets.extend(vec![&["main.rs"][..]; 17]);
+        let hints = find_co_changes(&["main.rs".to_string()], &commits_of(&sets), &CoChangeConfig::default());
+        assert!(hints.is_empty(), "{hints:?}");
+    }
+
+    #[test]
+    fn huge_commits_and_lockfiles_are_ignored() {
+        let big: Vec<String> = (0..40).map(|i| format!("f{i}.rs")).collect();
+        let mut commits: Vec<HashSet<String>> = (0..3)
+            .map(|_| big.iter().cloned().chain(["api.rs".to_string()]).collect())
+            .collect();
+        commits.extend(commits_of(&[&["api.rs", "Cargo.lock"][..]; 3]));
+        let hints = find_co_changes(&["api.rs".to_string()], &commits, &CoChangeConfig::default());
+        assert!(hints.is_empty(), "{hints:?}");
+        assert!(is_noise_file("web/package-lock.json") && is_noise_file("CHANGELOG.md"));
+        assert!(is_noise_file("vendor/lib/x.go") && !is_noise_file("src/vendors.rs"));
+    }
+
+    /// Replays real history to measure how useful co-change hints are.
+    /// For each recent commit with 2 to 30 files, every file in it is given to
+    /// `find_co_changes` alone, with only older commits as history. A hint is a hit
+    /// when the related file really was in that same commit.
+    ///
+    /// VERDICT_CALIBRATE_REPO=/path/to/repo cargo test --release calibrate -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn calibrate() {
+        let Ok(repo) = std::env::var("VERDICT_CALIBRATE_REPO") else {
+            eprintln!("set VERDICT_CALIBRATE_REPO");
+            return;
+        };
+        let samples = 300;
+        let window = 200;
+        let log = run_git_in(
+            Path::new(&repo),
+            &["log", "--no-merges", &format!("-n{}", samples + window), "--name-only", "--pretty=format:---COMMIT---"],
+        )
+        .unwrap();
+        let commits = parse_commit_histories(&log);
+        let old = CoChangeConfig { min_count: 3, min_confidence: 0.0, max_commit_files: usize::MAX, skip_noise_files: false };
+        for (label, cfg) in [("before", old), ("after", CoChangeConfig::default())] {
+            let (mut queries, mut queries_with_hints, mut hints_total, mut hits) = (0, 0, 0, 0);
+            for i in 0..samples.min(commits.len().saturating_sub(1)) {
+                let target = &commits[i];
+                if target.len() < 2 || target.len() > 30 {
+                    continue;
+                }
+                let end = (i + 1 + window).min(commits.len());
+                let history = &commits[i + 1..end];
+                for f in target {
+                    queries += 1;
+                    let hints = find_co_changes(&[f.clone()], history, &cfg);
+                    let shown: Vec<_> = hints.iter().take(6).collect();
+                    if !shown.is_empty() {
+                        queries_with_hints += 1;
+                    }
+                    hints_total += shown.len();
+                    hits += shown.iter().filter(|h| target.contains(&h.related_file)).count();
+                }
+            }
+            let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
+            println!(
+                "{label:>6}: {queries} file checks, {:.0}% got hints, {hints_total} hints shown, {:.0}% of hints were right",
+                pct(queries_with_hints, queries),
+                pct(hits, hints_total)
+            );
+        }
     }
 
     #[test]
