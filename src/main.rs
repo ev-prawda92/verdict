@@ -258,6 +258,8 @@ pub struct ParsedDiff {
     pub hunks: Vec<DiffHunk>,
     /// Files whose added lines include inline test markers such as `#[test]`.
     pub inline_test_files: HashSet<String>,
+    /// Non-blank lines added or removed, per file.
+    pub changed_lines: HashMap<String, usize>,
 }
 
 /// Markers that mean a test was written or changed inside a code file.
@@ -297,6 +299,7 @@ pub fn parse_diff(raw_diff: &str) -> ParsedDiff {
             let Some(file) = current_file.as_ref() else {
                 continue;
             };
+            parsed.changed_lines.entry(file.clone()).or_insert(0);
             if let Some(plus_part) = after_at.split(" +").nth(1) {
                 let range_token = plus_part.split_whitespace().next().unwrap_or("");
                 let mut parts = range_token.split(',');
@@ -317,9 +320,16 @@ pub fn parse_diff(raw_diff: &str) -> ParsedDiff {
             continue;
         }
         if in_hunk {
-            if let (Some(added), Some(file)) = (line.strip_prefix('+'), current_file.as_ref()) {
-                if has_inline_test_marker(added) {
-                    parsed.inline_test_files.insert(file.clone());
+            if let Some(file) = current_file.as_ref() {
+                if let Some(content) = line.strip_prefix('+').or_else(|| line.strip_prefix('-')) {
+                    if !content.trim().is_empty() {
+                        *parsed.changed_lines.entry(file.clone()).or_insert(0) += 1;
+                    }
+                }
+                if let Some(added) = line.strip_prefix('+') {
+                    if has_inline_test_marker(added) {
+                        parsed.inline_test_files.insert(file.clone());
+                    }
                 }
             }
         }
@@ -483,6 +493,24 @@ pub fn find_untested_files(changed_paths: &[String], inline_tested: &HashSet<Str
         .collect()
 }
 
+/// Code changes smaller than this many non-blank lines (added plus removed) are not
+/// flagged as untested: a typo fix, a renamed variable or a one-line tweak rarely needs
+/// a new test, and flagging them is what makes developers tune a tool out.
+pub const MIN_UNTESTED_LINES: usize = 10;
+
+/// Keeps only the files that changed at least `min_lines` lines. Files with no known
+/// size are kept, so verdict errs towards speaking up when it cannot tell.
+pub fn drop_small_changes(
+    files: Vec<String>,
+    changed_lines: &HashMap<String, usize>,
+    min_lines: usize,
+) -> Vec<String> {
+    files
+        .into_iter()
+        .filter(|f| changed_lines.get(f).map_or(true, |&n| n >= min_lines))
+        .collect()
+}
+
 fn short_branch(branch: &str) -> &str {
     branch.strip_prefix("refs/heads/").unwrap_or(branch)
 }
@@ -629,6 +657,7 @@ fn collect_report(
 
     // Files git has not seen yet are not in the diff: look inside them for inline tests.
     let mut inline_tested = parsed.inline_test_files.clone();
+    let mut changed_lines = parsed.changed_lines.clone();
     for f in &changed_files {
         if inline_tested.contains(f) || !is_code_path(f) {
             continue;
@@ -639,6 +668,9 @@ fn collect_report(
                 if has_inline_test_marker(&text) {
                     inline_tested.insert(f.clone());
                 }
+                // A file git has not seen yet is all new lines.
+                let lines = text.lines().filter(|l| !l.trim().is_empty()).count();
+                changed_lines.insert(f.clone(), lines);
             }
         }
     }
@@ -681,7 +713,11 @@ fn collect_report(
         .filter(|f| root.join(f).exists())
         .cloned()
         .collect();
-    let untested_files = find_untested_files(&live_files, &inline_tested);
+    let untested_files = drop_small_changes(
+        find_untested_files(&live_files, &inline_tested),
+        &changed_lines,
+        MIN_UNTESTED_LINES,
+    );
 
     Ok(Some(VerdictReport {
         worktree_collisions,
@@ -1010,6 +1046,31 @@ diff --git a/a.rs b/a.rs
     }
 
     #[test]
+    fn counts_non_blank_changed_lines_per_file() {
+        let diff = "\
+diff --git a/a.rs b/a.rs
+--- a/a.rs
++++ b/a.rs
+@@ -1,3 +1,3 @@
+-fn old() {}
++fn new() {}
++
+ fn same() {}
+diff --git a/b.rs b/b.rs
+--- a/b.rs
++++ b/b.rs
+@@ -1,1 +1,2 @@
++   
+";
+        let parsed = parse_diff(diff);
+        assert_eq!(parsed.changed_lines.get("a.rs"), Some(&2));
+        assert_eq!(parsed.changed_lines.get("b.rs"), Some(&0), "whitespace-only is zero, not unknown");
+        let sizes = parsed.changed_lines;
+        let kept = drop_small_changes(strings(&["a.rs", "b.rs", "new.rs"]), &sizes, 2);
+        assert_eq!(kept, strings(&["a.rs", "new.rs"]), "unknown sizes are kept");
+    }
+
+    #[test]
     fn finds_inline_tests_in_added_lines() {
         let diff = "\
 diff --git a/src/lib.rs b/src/lib.rs
@@ -1190,6 +1251,52 @@ diff --git a/src/other.rs b/src/other.rs
         for files in examples {
             println!("EXAMPLE flagged despite tests: {}", files.join("  "));
         }
+
+        // Size thresholds need line counts, which need file contents: only on full clones.
+        if std::env::var("VERDICT_CALIBRATE_LINES").is_err() {
+            return;
+        }
+        let numstat = run_git_in(
+            Path::new(&repo),
+            &["log", "--no-merges", "--no-renames", &format!("-n{samples}"), "--numstat", "--pretty=format:---COMMIT---"],
+        )
+        .unwrap();
+        let mut sized: Vec<HashMap<String, usize>> = Vec::new();
+        for line in numstat.lines() {
+            if line == "---COMMIT---" {
+                sized.push(HashMap::new());
+                continue;
+            }
+            let mut parts = line.splitn(3, '\t');
+            if let (Some(added), Some(removed), Some(path), Some(current)) =
+                (parts.next(), parts.next(), parts.next(), sized.last_mut())
+            {
+                // Binary files show "-"; count them as unknown size.
+                let size = added.parse::<usize>().ok().zip(removed.parse::<usize>().ok()).map(|(a, r)| a + r);
+                if let Some(n) = size {
+                    current.insert(path.to_string(), n);
+                } else {
+                    current.insert(path.to_string(), usize::MAX);
+                }
+            }
+        }
+        let sized: Vec<_> = sized.into_iter().filter(|c| !c.is_empty() && c.len() <= 30).collect();
+        let code_commits: Vec<_> = sized
+            .iter()
+            .filter(|c| c.keys().any(|f| is_code_path(f) && !is_test_path(f)))
+            .collect();
+        let mut row = format!("LINES {} code commits | untested flagged at threshold:", code_commits.len());
+        for threshold in [1, 5, 10, 20, 40] {
+            let flagged = code_commits
+                .iter()
+                .filter(|c| {
+                    let files: Vec<String> = c.keys().cloned().collect();
+                    !drop_small_changes(find_untested_files(&files, &HashSet::new()), c, threshold).is_empty()
+                })
+                .count();
+            row.push_str(&format!(" {threshold}+ lines {:.0}% |", pct(flagged, code_commits.len())));
+        }
+        println!("{row}");
     }
 
     #[test]
@@ -1392,6 +1499,11 @@ diff --git a/src/other.rs b/src/other.rs
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         }
 
+        /// `n` lines of distinct code, enough to count as a real change.
+        fn code(tag: &str, n: usize) -> String {
+            (0..n).map(|i| format!("fn {tag}{i}() {{}}\n")).collect()
+        }
+
         fn write(dir: &Path, rel: &str, text: &str) {
             let p = dir.join(rel);
             fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1420,7 +1532,7 @@ diff --git a/src/other.rs b/src/other.rs
         #[test]
         fn running_from_a_subfolder_does_not_collide_with_itself() {
             let (_sb, main, _other) = repo_with_sibling();
-            write(&main, "src/api/handler.rs", "fn a() { 1 }\n");
+            write(&main, "src/api/handler.rs", &code("a", 12));
             let r = report(&main.join("src/api"));
             assert!(r.worktree_collisions.is_empty(), "{:?}", r.worktree_collisions);
             assert_eq!(r.untested_files, vec!["src/api/handler.rs".to_string()]);
@@ -1429,7 +1541,7 @@ diff --git a/src/other.rs b/src/other.rs
         #[test]
         fn untracked_files_are_seen() {
             let (_sb, main, _other) = repo_with_sibling();
-            write(&main, "src/api/new_module.rs", "fn n() {}\n");
+            write(&main, "src/api/new_module.rs", &code("n", 12));
             let r = report(&main);
             assert_eq!(r.untested_files, vec!["src/api/new_module.rs".to_string()]);
 
@@ -1478,6 +1590,18 @@ diff --git a/src/other.rs b/src/other.rs
         }
 
         #[test]
+        fn small_and_whitespace_changes_are_not_flagged_as_untested() {
+            let (_sb, main, _other) = repo_with_sibling();
+            write(&main, "src/api/handler.rs", "fn a() { 1 }\n");
+            write(&main, "src/api/schema.rs", "fn b() {}\n\n\n");
+            write(&main, "src/api/tiny.rs", "fn t() {}\n");
+            assert!(report(&main).untested_files.is_empty());
+
+            write(&main, "src/api/handler.rs", &code("a", 12));
+            assert_eq!(report(&main).untested_files, vec!["src/api/handler.rs".to_string()]);
+        }
+
+        #[test]
         fn deleted_files_are_not_flagged_as_untested() {
             let (_sb, main, _other) = repo_with_sibling();
             fs::remove_file(main.join("src/api/schema.rs")).unwrap();
@@ -1488,7 +1612,7 @@ diff --git a/src/other.rs b/src/other.rs
         fn empty_repo_reports_without_error() {
             let sb = sandbox();
             git(&sb.0, &["init", "-q"]);
-            write(&sb.0, "src/lib.rs", "fn x() {}\n");
+            write(&sb.0, "src/lib.rs", &code("x", 12));
             let r = collect_report(&sb.0, 3, 200).unwrap().unwrap();
             assert_eq!(r.untested_files, vec!["src/lib.rs".to_string()]);
         }
