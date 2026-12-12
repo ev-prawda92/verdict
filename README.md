@@ -7,7 +7,7 @@
 [![CI](https://github.com/ev-prawda92/verdict/actions/workflows/ci.yml/badge.svg)](https://github.com/ev-prawda92/verdict/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ev-prawda92/verdict)](https://github.com/ev-prawda92/verdict/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
-[![Works with Claude Code](https://img.shields.io/badge/works%20with-Claude%20Code-8A63D2)](#use-it-with-claude-code)
+[![Works with Claude Code | Codex](https://img.shields.io/badge/works%20with-Claude%20Code%20%7C%20Codex-8A63D2)](#use-it-with-claude-code)
 
 </div>
 
@@ -65,6 +65,16 @@ This adds verdict to `~/.claude/settings.json` for all your projects (use `--pro
 
 verdict never blocks Claude and never fails a session. Remove it with `verdict uninstall-hook`.
 
+## Use it with Codex
+
+```bash
+verdict install-hook --agent codex
+```
+
+This adds verdict to `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`; use `--project` for `.codex/hooks.json` in the current project). Codex runs a new hook only after you trust it, so **start Codex, type `/hooks`, and trust verdict's two hooks**. After that, Codex hears from verdict after it edits files or runs shell commands, but only when verdict has something new to say, and again after the conversation is compacted.
+
+verdict never blocks Codex or replaces a tool's result. Remove it with `verdict uninstall-hook --agent codex`.
+
 ## Use it yourself
 
 ```bash
@@ -101,15 +111,15 @@ We replayed the last 1,000 commits of React, VS Code, Django, Rails, Kubernetes,
 | Command | What it does |
 |---|---|
 | `verdict` / `verdict check` | Report on the current changes (silent if nothing stands out) |
-| `verdict install-hook` | Add verdict to Claude Code (`--project`, `--dry-run`) |
+| `verdict install-hook` | Add verdict to Claude Code (`--agent codex` for Codex; `--project`, `--dry-run`) |
 | `verdict uninstall-hook` | Remove it again |
 | `verdict init` | Write a `.verdict.toml` with every setting explained |
-| `verdict hook` | Hook mode, used by Claude Code (reads the hook's JSON on stdin) |
+| `verdict hook` | Hook mode, used by Claude Code and Codex (reads the hook's JSON on stdin) |
 | `verdict post-compact` | The report, headed as a brief for after compaction |
 
 ## Other AI coding agents
 
-The checks only read git, so `verdict check` works with any agent or none: run it yourself, or from your agent's own hook or rules. One-command setup is Claude Code only for now; support for more agents is planned.
+The checks only read git, so `verdict check` works with any agent or none: run it yourself, or from your agent's own hook or rules. One-command setup covers Claude Code and Codex today; more agents are planned.
 
 ## Contributing
 

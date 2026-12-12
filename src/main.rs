@@ -762,16 +762,18 @@ Usage: verdict [command] [options]
 Commands:
   check            Report risky blind spots in the current changes (default).
   post-compact     Same report, headed as a brief for after context compaction.
-  hook             Claude Code hook mode: reads the hook's JSON on stdin and
-                   passes the report to Claude only when it is new.
+  hook             Hook mode for Claude Code and Codex: reads the hook's JSON on
+                   stdin and passes the report to the agent only when it is new.
   install-hook     Add verdict to Claude Code (all your projects).
   uninstall-hook   Remove verdict from Claude Code.
   init             Write a .verdict.toml with every setting explained.
 
 Options:
   --json           With check: print the full report as JSON.
+  --agent codex    With install-hook/uninstall-hook: Codex instead of Claude Code
+                   (~/.codex/hooks.json; trust the hooks once in Codex's /hooks).
   --project        With install-hook/uninstall-hook: only this project
-                   (.claude/settings.local.json, not committed).
+                   (.claude/settings.local.json, not committed; or .codex/hooks.json).
   --dry-run        With install-hook/uninstall-hook: show the change, write nothing.
   -h, --help       Show this help.
   -V, --version    Show the version.
@@ -789,15 +791,27 @@ enum Mode {
 enum Cli {
     Run { mode: Mode, json: bool },
     Init,
-    Hooks { install: bool, scope: install::Scope, dry_run: bool },
+    Hooks { agent: install::Agent, install: bool, scope: install::Scope, dry_run: bool },
     Help,
     Version,
 }
 
 fn parse_args(args: &[String]) -> Result<Cli, String> {
     let (mut json, mut project, mut dry_run) = (false, false, false);
+    let mut agent: Option<install::Agent> = None;
     let mut command: Option<&str> = None;
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let agent_name = match arg.as_str() {
+            "--agent" => Some(args.next().ok_or("--agent needs a name: claude or codex")?.as_str()),
+            other => other.strip_prefix("--agent="),
+        };
+        if let Some(name) = agent_name {
+            let parsed = install::Agent::parse(name)
+                .ok_or_else(|| format!("unknown agent '{name}'; verdict can install into claude or codex"))?;
+            agent = Some(parsed);
+            continue;
+        }
         match arg.as_str() {
             "--json" => json = true,
             "--project" => project = true,
@@ -814,8 +828,8 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     }
     let command = command.unwrap_or("check");
     let hooks = matches!(command, "install-hook" | "uninstall-hook");
-    if (project || dry_run) && !hooks {
-        return Err("--project and --dry-run go with install-hook or uninstall-hook".to_string());
+    if (project || dry_run || agent.is_some()) && !hooks {
+        return Err("--agent, --project and --dry-run go with install-hook or uninstall-hook".to_string());
     }
     if json && !matches!(command, "check" | "post-compact") {
         return Err("--json goes with check".to_string());
@@ -823,6 +837,7 @@ fn parse_args(args: &[String]) -> Result<Cli, String> {
     Ok(match command {
         "init" => Cli::Init,
         "install-hook" | "uninstall-hook" => Cli::Hooks {
+            agent: agent.unwrap_or(install::Agent::Claude),
             install: command == "install-hook",
             scope: if project { install::Scope::Project } else { install::Scope::User },
             dry_run,
@@ -853,23 +868,27 @@ fn run_init() -> Result<String, String> {
     ))
 }
 
-fn run_hooks(install: bool, scope: install::Scope, dry_run: bool) -> Result<String, String> {
+fn run_hooks(agent: install::Agent, install: bool, scope: install::Scope, dry_run: bool) -> Result<String, String> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .ok_or("could not find your home folder (HOME is not set)")?;
-    let path = install::settings_path(scope, &home, &project_root());
+    let codex_home = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let path = install::settings_path(agent, scope, &home, codex_home.as_deref(), &project_root());
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .map_err(|e| format!("could not find the verdict program's location: {e}"))?;
-    install::run(&path, install, &install::hook_command(&exe), dry_run)
+    install::run(&path, agent, install, &install::hook_command(&exe), dry_run)
 }
 
-/// Tools that can change files. Batches with none of these (reads, searches) never
-/// trigger a check.
-const EDITING_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell"];
+/// Tools that can change files, as Claude Code and Codex name them. Batches with none of
+/// these (reads, searches) never trigger a check. Codex reports file edits as
+/// `apply_patch` and its shell tools as `Bash`.
+const EDITING_TOOLS: &[&str] = &[
+    "Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell", "apply_patch", "exec_command", "shell",
+];
 
-/// What a Claude Code hook invocation asks verdict to do.
+/// What a hook invocation (from Claude Code or Codex) asks verdict to do.
 #[derive(Debug, PartialEq, Eq)]
 enum HookPlan {
     /// Nothing that could have changed files: stay silent without running git.
@@ -1016,7 +1035,9 @@ fn main() -> ExitCode {
     let (mode, as_json) = match parse_args(&args) {
         Ok(Cli::Run { mode, json }) => (mode, json),
         Ok(Cli::Init) => return report_outcome(run_init()),
-        Ok(Cli::Hooks { install, scope, dry_run }) => return report_outcome(run_hooks(install, scope, dry_run)),
+        Ok(Cli::Hooks { agent, install, scope, dry_run }) => {
+            return report_outcome(run_hooks(agent, install, scope, dry_run))
+        }
         Ok(Cli::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -1502,12 +1523,19 @@ diff --git a/src/other.rs b/src/other.rs
         assert_eq!(a(&["init"]), Ok(Cli::Init));
         assert_eq!(
             a(&["install-hook"]),
-            Ok(Cli::Hooks { install: true, scope: install::Scope::User, dry_run: false })
+            Ok(Cli::Hooks { agent: install::Agent::Claude, install: true, scope: install::Scope::User, dry_run: false })
         );
         assert_eq!(
             a(&["uninstall-hook", "--project", "--dry-run"]),
-            Ok(Cli::Hooks { install: false, scope: install::Scope::Project, dry_run: true })
+            Ok(Cli::Hooks { agent: install::Agent::Claude, install: false, scope: install::Scope::Project, dry_run: true })
         );
+        let codex = Cli::Hooks { agent: install::Agent::Codex, install: true, scope: install::Scope::User, dry_run: false };
+        assert_eq!(a(&["install-hook", "--agent", "codex"]), Ok(codex));
+        let codex = Cli::Hooks { agent: install::Agent::Codex, install: true, scope: install::Scope::User, dry_run: false };
+        assert_eq!(a(&["--agent=Codex", "install-hook"]), Ok(codex));
+        assert!(a(&["install-hook", "--agent", "cursor"]).unwrap_err().contains("claude or codex"));
+        assert!(a(&["install-hook", "--agent"]).is_err());
+        assert!(a(&["check", "--agent", "codex"]).is_err());
         assert_eq!(a(&["help"]), Ok(Cli::Help));
         assert_eq!(a(&["--version"]), Ok(Cli::Version));
         assert!(a(&["chek"]).is_err(), "a typo must not silently run a check");
@@ -1545,6 +1573,24 @@ diff --git a/src/other.rs b/src/other.rs
         assert_eq!(plan_hook(&compact), HookPlan::AfterCompaction);
         let startup = serde_json::json!({ "hook_event_name": "SessionStart", "source": "startup" });
         assert_eq!(plan_hook(&startup), HookPlan::Ignore);
+    }
+
+    #[test]
+    fn codex_edits_and_shell_commands_are_checked() {
+        for tool in ["apply_patch", "Bash"] {
+            let call = serde_json::json!({
+                "hook_event_name": "PostToolUse", "tool_name": tool, "tool_input": {"command": "..."},
+                "session_id": "s", "cwd": "/repo", "turn_id": "t", "model": "m"
+            });
+            assert_eq!(plan_hook(&call), HookPlan::AfterEdits { event: "PostToolUse".to_string() }, "{tool}");
+        }
+        let mcp = serde_json::json!({ "hook_event_name": "PostToolUse", "tool_name": "mcp__fs__read" });
+        assert_eq!(plan_hook(&mcp), HookPlan::Ignore);
+        let plan = plan_hook(&serde_json::json!({ "hook_event_name": "PostToolUse", "tool_name": "apply_patch" }));
+        let out = hook_response(&plan, "Changed code without a matching test change:\n  - src/a.rs", None).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+        assert!(v.get("decision").is_none(), "verdict never blocks or replaces a tool result");
     }
 
     #[test]
