@@ -1,12 +1,23 @@
+<div align="center">
+
 # verdict
 
-**verdict tells you, and your AI coding agent, what a change might have missed.** It stays silent when a change looks routine, and speaks up when:
+**Catch what your AI coding agent missed, before it ships.**
+
+[![CI](https://github.com/ev-prawda92/verdict/actions/workflows/ci.yml/badge.svg)](https://github.com/ev-prawda92/verdict/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ev-prawda92/verdict)](https://github.com/ev-prawda92/verdict/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![Works with Claude Code](https://img.shields.io/badge/works%20with-Claude%20Code-8A63D2)](#use-it-with-claude-code)
+
+</div>
+
+AI agents write code fast, and miss the same things people do: the other file that always changes with this one, the test nobody updated, the second session editing the same file in another worktree. **verdict notices, and tells the agent while it can still fix it.**
+
+It stays silent when a change looks routine, and speaks up when:
 
 - a file you changed is **also being changed in another worktree or branch**, before the two collide;
 - a file that **usually changes together with yours** hasn't been touched;
 - **code changed with no test change** that could cover it.
-
-It reads only your local git history. Your code never leaves your computer, and verdict makes no network requests.
 
 ```text
 Worktree overlaps:
@@ -16,6 +27,12 @@ Historical co-change neighbors not in diff:
 Changed code without a matching test change:
   - src/billing.rs
 ```
+
+<!-- Demo GIF goes here: two agent sessions edit the same file and verdict flags the overlap. -->
+
+**Private by design.** verdict reads only your local git history. Your code never leaves your computer, and verdict makes no network requests. It's a single small binary with no runtime to install.
+
+**Tested on real history.** Replayed against 7,000 commits from React, VS Code, Django, Rails, Kubernetes, Rust and Homebrew, its "this file usually changes too" hints were right 52–75% of the time. See [How well it works](#how-well-it-works).
 
 ## Install
 
@@ -89,3 +106,17 @@ We replayed the last 1,000 commits of React, VS Code, Django, Rails, Kubernetes,
 | `verdict init` | Write a `.verdict.toml` with every setting explained |
 | `verdict hook` | Hook mode, used by Claude Code (reads the hook's JSON on stdin) |
 | `verdict post-compact` | The report, headed as a brief for after compaction |
+
+## Other AI coding agents
+
+The checks only read git, so `verdict check` works with any agent or none: run it yourself, or from your agent's own hook or rules. One-command setup is Claude Code only for now; support for more agents is planned.
+
+## Contributing
+
+Bug reports, false alarms and ideas are all welcome. A false alarm with the file names involved is one of the most useful things you can send. See [CONTRIBUTING.md](CONTRIBUTING.md). To report a security problem, see [SECURITY.md](SECURITY.md).
+
+## License
+
+verdict is available under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
+
+Unless you say otherwise, any contribution you submit for inclusion in verdict is dual-licensed the same way, with no additional terms or conditions.

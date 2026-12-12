@@ -41,11 +41,11 @@ jobs:
           name="verdict-${{ matrix.target }}"
           mkdir -p dist
           if [[ "${{ matrix.target }}" == *windows* ]]; then
-            cp "target/${{ matrix.target }}/release/verdict.exe" dist/
-            (cd dist && 7z a "$name.zip" verdict.exe >/dev/null && rm verdict.exe)
+            cp "target/${{ matrix.target }}/release/verdict.exe" LICENSE-MIT LICENSE-APACHE dist/
+            (cd dist && 7z a "$name.zip" verdict.exe LICENSE-MIT LICENSE-APACHE >/dev/null && rm verdict.exe LICENSE-MIT LICENSE-APACHE)
           else
-            cp "target/${{ matrix.target }}/release/verdict" dist/
-            (cd dist && tar czf "$name.tar.gz" verdict && rm verdict)
+            cp "target/${{ matrix.target }}/release/verdict" LICENSE-MIT LICENSE-APACHE dist/
+            (cd dist && tar czf "$name.tar.gz" verdict LICENSE-MIT LICENSE-APACHE && rm verdict LICENSE-MIT LICENSE-APACHE)
           fi
       - uses: actions/upload-artifact@v4
         with:

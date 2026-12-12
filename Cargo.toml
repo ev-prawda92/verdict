@@ -2,6 +2,12 @@
 name = "verdict"
 version = "0.3.0"
 edition = "2021"
+description = "Tells you, and your AI coding agent, what a change might have missed"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ev-prawda92/verdict"
+readme = "README.md"
+keywords = ["git", "claude-code", "ai-agents", "code-review", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
