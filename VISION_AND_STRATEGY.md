@@ -59,11 +59,14 @@ cargo build --release
 ```
 
 ### Claude Code Hook Integration (`.claude/hooks/settings.example.json`)
-Install the binary on your PATH, then copy the `hooks` block from `.claude/hooks/settings.example.json` into `~/.claude/settings.json` (all projects) or a project's `.claude/settings.json`:
+Install verdict (see README.md), then run:
 
 ```bash
-cargo install --path .
+verdict install-hook            # all projects: ~/.claude/settings.json
+verdict install-hook --project  # this project only: .claude/settings.local.json
 ```
+
+It merges verdict's hooks into the settings file, keeps everything else and its order, saves a backup, and can be undone with `verdict uninstall-hook`. The equivalent JSON is in `.claude/hooks/settings.example.json`.
 
 `verdict hook` reads the hook's JSON on stdin and answers in the JSON form Claude Code passes to Claude (`hookSpecificOutput.additionalContext`). Plain printed text from these events does not reach Claude: on Claude Code 2.1.329 (9 Dec 2026), a hook printing plain text ran but Claude reported seeing nothing, while `verdict hook` reached Claude both after an edit and after `/compact`.
 

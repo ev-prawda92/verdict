@@ -1,3 +1,6 @@
+mod config;
+mod install;
+
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -464,10 +467,21 @@ fn is_within(dir: &str, home: &str) -> bool {
 ///   `tests/handler_test.rs`), wherever it lives; or
 /// - inline tests inside the file itself (`inline_tested`).
 pub fn find_untested_files(changed_paths: &[String], inline_tested: &HashSet<String>) -> Vec<String> {
+    find_untested_files_with(changed_paths, inline_tested, &|_| false)
+}
+
+/// [`find_untested_files`], where `extra_test` marks more files as tests (from the
+/// repository's settings).
+pub fn find_untested_files_with(
+    changed_paths: &[String],
+    inline_tested: &HashSet<String>,
+    extra_test: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let is_test = |p: &str| is_test_path(p) || extra_test(p);
     let tests: Vec<&str> = changed_paths
         .iter()
         .map(String::as_str)
-        .filter(|p| is_test_path(p))
+        .filter(|p| is_test(p))
         .collect();
     let test_subjects: HashSet<(String, String)> = tests
         .iter()
@@ -478,11 +492,16 @@ pub fn find_untested_files(changed_paths: &[String], inline_tested: &HashSet<Str
             (language_family(name), subject)
         })
         .collect();
-    let test_homes: Vec<&str> = tests.iter().map(|p| test_home(p)).collect();
+    // Tests declared in the settings (usually end-to-end or integration suites)
+    // cover the whole repository, like a root `tests/` folder.
+    let test_homes: Vec<&str> = tests
+        .iter()
+        .map(|p| if is_test_path(p) { test_home(p) } else { "" })
+        .collect();
 
     changed_paths
         .iter()
-        .filter(|p| is_code_path(p) && !is_test_path(p))
+        .filter(|p| is_code_path(p) && !is_test(p))
         .filter(|p| !inline_tested.contains(p.as_str()))
         .filter(|p| {
             let (dir, name) = split_name(p);
@@ -492,11 +511,6 @@ pub fn find_untested_files(changed_paths: &[String], inline_tested: &HashSet<Str
         .cloned()
         .collect()
 }
-
-/// Code changes smaller than this many non-blank lines (added plus removed) are not
-/// flagged as untested: a typo fix, a renamed variable or a one-line tweak rarely needs
-/// a new test, and flagging them is what makes developers tune a tool out.
-pub const MIN_UNTESTED_LINES: usize = 10;
 
 /// Keeps only the files that changed at least `min_lines` lines. Files with no known
 /// size are kept, so verdict errs towards speaking up when it cannot tell.
@@ -624,11 +638,7 @@ fn sibling_changes(
 
 /// Builds the report for the repository containing `start_dir`.
 /// Returns `Ok(None)` when `start_dir` is not inside a git work tree.
-fn collect_report(
-    start_dir: &Path,
-    min_co_change: usize,
-    commit_limit: usize,
-) -> Result<Option<VerdictReport>, String> {
+fn collect_report(start_dir: &Path) -> Result<Option<VerdictReport>, String> {
     let root = match run_git_in(start_dir, &["rev-parse", "--show-toplevel"]) {
         Ok(out) => PathBuf::from(out.trim()),
         Err(e) if e.starts_with("git invocation failed") => return Err(e),
@@ -636,7 +646,16 @@ fn collect_report(
     };
     let has_head = run_git_in(&root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
 
-    let changed_files = working_changes(&root, has_head)?;
+    let (cfg, warning) = config::load(&root);
+    if let Some(warning) = warning {
+        // stderr: shown in a terminal, never passed to Claude by a hook that exits 0.
+        eprintln!("verdict: {warning}");
+    }
+
+    let changed_files: Vec<String> = working_changes(&root, has_head)?
+        .into_iter()
+        .filter(|f| !cfg.is_ignored(f))
+        .collect();
 
     let parsed = if has_head {
         let diff_raw = run_git_in(
@@ -675,27 +694,30 @@ fn collect_report(
         }
     }
 
-    let co_change_hints = if has_head {
-        let limit_arg = format!("-n{commit_limit}");
+    let co_change_hints = if has_head && cfg.checks.co_change {
+        let limit_arg = format!("-n{}", cfg.co_change.history);
         let log_raw = run_git_in(
             &root,
             &["log", &limit_arg, "--name-only", "--pretty=format:---COMMIT---"],
         )?;
         let commits = parse_commit_histories(&log_raw);
-        let config = CoChangeConfig {
-            min_count: min_co_change,
-            ..CoChangeConfig::default()
+        let co_cfg = CoChangeConfig {
+            min_count: cfg.co_change.min_count,
+            min_confidence: cfg.co_change.min_confidence,
+            max_commit_files: cfg.co_change.max_commit_files,
+            skip_noise_files: true,
         };
         // A file that no longer exists cannot be the one you forgot to change.
-        find_co_changes(&changed_files, &commits, &config)
+        find_co_changes(&changed_files, &commits, &co_cfg)
             .into_iter()
+            .filter(|h| !cfg.is_ignored(&h.related_file))
             .filter(|h| root.join(&h.related_file).exists())
             .collect()
     } else {
         Vec::new()
     };
 
-    let worktree_collisions = if has_head {
+    let worktree_collisions = if has_head && cfg.checks.worktree_overlaps {
         let wt_raw = run_git_in(&root, &["worktree", "list", "--porcelain"])?;
         let siblings: Vec<SiblingChanges> = parse_worktrees_porcelain(&wt_raw)
             .into_iter()
@@ -703,6 +725,9 @@ fn collect_report(
             .filter_map(|wt| sibling_changes(&root, &changed_files, wt))
             .collect();
         find_worktree_collisions(&siblings)
+            .into_iter()
+            .filter(|c| !cfg.is_ignored(&c.file))
+            .collect()
     } else {
         Vec::new()
     };
@@ -713,11 +738,15 @@ fn collect_report(
         .filter(|f| root.join(f).exists())
         .cloned()
         .collect();
-    let untested_files = drop_small_changes(
-        find_untested_files(&live_files, &inline_tested),
-        &changed_lines,
-        MIN_UNTESTED_LINES,
-    );
+    let untested_files = if cfg.checks.untested {
+        let candidates = find_untested_files_with(&live_files, &inline_tested, &|p| cfg.is_extra_test(p))
+            .into_iter()
+            .filter(|f| !cfg.needs_no_test(f))
+            .collect();
+        drop_small_changes(candidates, &changed_lines, cfg.untested.min_lines)
+    } else {
+        Vec::new()
+    };
 
     Ok(Some(VerdictReport {
         worktree_collisions,
@@ -728,15 +757,24 @@ fn collect_report(
 }
 
 const USAGE: &str = "\
-Usage: verdict [check | post-compact | hook] [--json]
+Usage: verdict [command] [options]
 
-  check          Report risky blind spots in the current changes (default).
-  post-compact   Same report, headed as a brief for after context compaction.
-  hook           Claude Code hook mode: reads the hook's JSON on stdin and
-                 passes the report to Claude only when it is new.
-  --json         Print the full report as JSON.
-  -h, --help     Show this help.
-  -V, --version  Show the version.
+Commands:
+  check            Report risky blind spots in the current changes (default).
+  post-compact     Same report, headed as a brief for after context compaction.
+  hook             Claude Code hook mode: reads the hook's JSON on stdin and
+                   passes the report to Claude only when it is new.
+  install-hook     Add verdict to Claude Code (all your projects).
+  uninstall-hook   Remove verdict from Claude Code.
+  init             Write a .verdict.toml with every setting explained.
+
+Options:
+  --json           With check: print the full report as JSON.
+  --project        With install-hook/uninstall-hook: only this project
+                   (.claude/settings.local.json, not committed).
+  --dry-run        With install-hook/uninstall-hook: show the change, write nothing.
+  -h, --help       Show this help.
+  -V, --version    Show the version.
 
 verdict prints nothing when there is nothing worth your attention.";
 
@@ -750,34 +788,81 @@ enum Mode {
 #[derive(Debug, PartialEq, Eq)]
 enum Cli {
     Run { mode: Mode, json: bool },
+    Init,
+    Hooks { install: bool, scope: install::Scope, dry_run: bool },
     Help,
     Version,
 }
 
 fn parse_args(args: &[String]) -> Result<Cli, String> {
-    let mut json = false;
-    let mut mode: Option<Mode> = None;
+    let (mut json, mut project, mut dry_run) = (false, false, false);
+    let mut command: Option<&str> = None;
     for arg in args {
-        let next = match arg.as_str() {
-            "--json" => {
-                json = true;
-                continue;
-            }
+        match arg.as_str() {
+            "--json" => json = true,
+            "--project" => project = true,
+            "--dry-run" => dry_run = true,
             "-h" | "--help" | "help" => return Ok(Cli::Help),
             "-V" | "--version" => return Ok(Cli::Version),
-            "check" => Mode::Check,
-            "post-compact" => Mode::PostCompact,
-            "hook" => Mode::Hook,
+            "check" | "post-compact" | "hook" | "init" | "install-hook" | "uninstall-hook" => {
+                if command.replace(arg).is_some() {
+                    return Err(format!("unexpected extra command '{arg}'"));
+                }
+            }
             other => return Err(format!("unknown argument '{other}'")),
-        };
-        if mode.replace(next).is_some() {
-            return Err(format!("unexpected extra command '{arg}'"));
         }
     }
-    Ok(Cli::Run {
-        mode: mode.unwrap_or(Mode::Check),
-        json,
+    let command = command.unwrap_or("check");
+    let hooks = matches!(command, "install-hook" | "uninstall-hook");
+    if (project || dry_run) && !hooks {
+        return Err("--project and --dry-run go with install-hook or uninstall-hook".to_string());
+    }
+    if json && !matches!(command, "check" | "post-compact") {
+        return Err("--json goes with check".to_string());
+    }
+    Ok(match command {
+        "init" => Cli::Init,
+        "install-hook" | "uninstall-hook" => Cli::Hooks {
+            install: command == "install-hook",
+            scope: if project { install::Scope::Project } else { install::Scope::User },
+            dry_run,
+        },
+        "post-compact" => Cli::Run { mode: Mode::PostCompact, json },
+        "hook" => Cli::Run { mode: Mode::Hook, json },
+        _ => Cli::Run { mode: Mode::Check, json },
     })
+}
+
+/// The repository root containing the current folder, or the folder itself.
+fn project_root() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    run_git_in(&cwd, &["rev-parse", "--show-toplevel"])
+        .map(|out| PathBuf::from(out.trim()))
+        .unwrap_or(cwd)
+}
+
+fn run_init() -> Result<String, String> {
+    let path = project_root().join(config::FILE_NAME);
+    if path.exists() {
+        return Err(format!("{} already exists; edit it, or delete it and run init again", path.display()));
+    }
+    std::fs::write(&path, config::TEMPLATE).map_err(|e| format!("could not write {}: {e}", path.display()))?;
+    Ok(format!(
+        "Wrote {}. Every setting is at its default; change what you need and commit it.",
+        path.display()
+    ))
+}
+
+fn run_hooks(install: bool, scope: install::Scope, dry_run: bool) -> Result<String, String> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .ok_or("could not find your home folder (HOME is not set)")?;
+    let path = install::settings_path(scope, &home, &project_root());
+    let exe = std::env::current_exe()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| format!("could not find the verdict program's location: {e}"))?;
+    install::run(&path, install, &install::hook_command(&exe), dry_run)
 }
 
 /// Tools that can change files. Batches with none of these (reads, searches) never
@@ -891,7 +976,7 @@ fn run_hook() {
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-    let brief = match collect_report(&dir, 3, 200) {
+    let brief = match collect_report(&dir) {
         Ok(Some(report)) => format_compact_brief(&report),
         // Not a repo, or git failed: a hook must never get in the way.
         _ => return,
@@ -913,10 +998,25 @@ fn run_hook() {
     }
 }
 
+fn report_outcome(outcome: Result<String, String>) -> ExitCode {
+    match outcome {
+        Ok(message) => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("verdict: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mode, as_json) = match parse_args(&args) {
         Ok(Cli::Run { mode, json }) => (mode, json),
+        Ok(Cli::Init) => return report_outcome(run_init()),
+        Ok(Cli::Hooks { install, scope, dry_run }) => return report_outcome(run_hooks(install, scope, dry_run)),
         Ok(Cli::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -938,7 +1038,7 @@ fn main() -> ExitCode {
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
-    match collect_report(&cwd, 3, 200) {
+    match collect_report(&cwd) {
         Ok(None) => {}
         Ok(Some(report)) => {
             if as_json {
@@ -1399,10 +1499,21 @@ diff --git a/src/other.rs b/src/other.rs
         assert_eq!(a(&[]), Ok(Cli::Run { mode: Mode::Check, json: false }));
         assert_eq!(a(&["post-compact", "--json"]), Ok(Cli::Run { mode: Mode::PostCompact, json: true }));
         assert_eq!(a(&["hook"]), Ok(Cli::Run { mode: Mode::Hook, json: false }));
+        assert_eq!(a(&["init"]), Ok(Cli::Init));
+        assert_eq!(
+            a(&["install-hook"]),
+            Ok(Cli::Hooks { install: true, scope: install::Scope::User, dry_run: false })
+        );
+        assert_eq!(
+            a(&["uninstall-hook", "--project", "--dry-run"]),
+            Ok(Cli::Hooks { install: false, scope: install::Scope::Project, dry_run: true })
+        );
         assert_eq!(a(&["help"]), Ok(Cli::Help));
         assert_eq!(a(&["--version"]), Ok(Cli::Version));
         assert!(a(&["chek"]).is_err(), "a typo must not silently run a check");
         assert!(a(&["check", "hook"]).is_err());
+        assert!(a(&["check", "--project"]).is_err());
+        assert!(a(&["install-hook", "--json"]).is_err());
     }
 
     fn batch(tools: &[&str]) -> serde_json::Value {
@@ -1526,7 +1637,7 @@ diff --git a/src/other.rs b/src/other.rs
         }
 
         fn report(dir: &Path) -> VerdictReport {
-            collect_report(dir, 3, 200).unwrap().expect("inside a repo")
+            collect_report(dir).unwrap().expect("inside a repo")
         }
 
         #[test]
@@ -1609,18 +1720,57 @@ diff --git a/src/other.rs b/src/other.rs
         }
 
         #[test]
+        fn settings_file_changes_what_is_reported() {
+            let (_sb, main, other) = repo_with_sibling();
+            write(&main, "src/api/handler.rs", &code("a", 12));
+            write(&other, "src/api/handler.rs", &code("b", 12));
+            write(&main, "e2e/handler.it.ts", "it('works')\n");
+            let r = report(&main);
+            assert_eq!(r.worktree_collisions.len(), 1);
+            assert_eq!(r.untested_files, vec!["src/api/handler.rs".to_string()]);
+
+            // Extra test paths count as tests.
+            write(&main, ".verdict.toml", "[untested]\ntest_paths = [\"e2e/\"]\n");
+            assert!(report(&main).untested_files.is_empty());
+
+            // Checks can be switched off, and the threshold raised.
+            write(&main, ".verdict.toml", "[checks]\nworktree_overlaps = false\n[untested]\nmin_lines = 50\n");
+            let r = report(&main);
+            assert!(r.worktree_collisions.is_empty() && r.untested_files.is_empty());
+
+            // Ignored paths vanish from every check.
+            write(&main, ".verdict.toml", "ignore = [\"src/api/\"]\n");
+            let r = report(&main);
+            assert!(r.worktree_collisions.is_empty() && r.untested_files.is_empty());
+
+            // Code that needs no tests.
+            write(&main, ".verdict.toml", "[untested]\nignore = [\"handler.rs\"]\n");
+            let r = report(&main);
+            assert!(r.untested_files.is_empty());
+            assert_eq!(r.worktree_collisions.len(), 1, "other checks still run");
+        }
+
+        #[test]
+        fn broken_settings_fall_back_to_defaults() {
+            let (_sb, main, _other) = repo_with_sibling();
+            write(&main, "src/api/handler.rs", &code("a", 12));
+            write(&main, ".verdict.toml", "[checks\nuntested = false\n");
+            assert_eq!(report(&main).untested_files, vec!["src/api/handler.rs".to_string()]);
+        }
+
+        #[test]
         fn empty_repo_reports_without_error() {
             let sb = sandbox();
             git(&sb.0, &["init", "-q"]);
             write(&sb.0, "src/lib.rs", &code("x", 12));
-            let r = collect_report(&sb.0, 3, 200).unwrap().unwrap();
+            let r = collect_report(&sb.0).unwrap().unwrap();
             assert_eq!(r.untested_files, vec!["src/lib.rs".to_string()]);
         }
 
         #[test]
         fn outside_a_repo_is_silent() {
             let sb = sandbox();
-            assert_eq!(collect_report(&sb.0, 3, 200).unwrap(), None);
+            assert_eq!(collect_report(&sb.0).unwrap(), None);
         }
     }
 }
